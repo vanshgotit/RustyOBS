@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use rustyobs_core::capture::{CaptureConfig, CaptureTarget};
-use rustyobs_core::video::{PixelFormat, VideoFrame};
+use rustyobs_core::capture::{CaptureConfig, CaptureManager, CaptureTarget, XcapCaptureBackend};
+use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFrame};
 use rustyobs_core::{
     AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, CaptureState, RecordingState,
     RustyObsError, SceneId, SourceId, StreamingState,
@@ -329,4 +329,41 @@ fn audio_mixer_volume_and_mute_controls() {
         })
         .unwrap_err();
     assert!(matches!(err, RustyObsError::DeviceUnavailable(_)));
+}
+
+#[test]
+fn captured_frame_validation_and_rgba_to_bgra() {
+    let mut frame = CapturedFrame {
+        width: 2,
+        height: 1,
+        timestamp_ns: 1_000_000,
+        format: PixelFormat::Rgba8,
+        bytes: vec![10, 20, 30, 255, 40, 50, 60, 128],
+    };
+    assert!(frame.validate().is_ok());
+
+    frame.convert_rgba_to_bgra_in_place();
+    assert_eq!(frame.format, PixelFormat::Bgra8);
+    assert_eq!(frame.bytes, vec![30, 20, 10, 255, 60, 50, 40, 128]);
+
+    let bad_len = CapturedFrame {
+        width: 2,
+        height: 2,
+        timestamp_ns: 0,
+        format: PixelFormat::Rgba8,
+        bytes: vec![0; 4],
+    };
+    assert!(matches!(
+        bad_len.validate().unwrap_err(),
+        RustyObsError::UnsupportedFormat(_)
+    ));
+}
+
+#[test]
+fn capture_backend_stop_when_idle_is_safe() {
+    let mut backend = XcapCaptureBackend::new();
+    assert!(backend.stop().is_ok());
+    assert!(backend.try_recv_frame().is_none());
+    assert!(backend.try_recv_event().is_none());
+    assert_eq!(backend.metrics().frames_received, 0);
 }

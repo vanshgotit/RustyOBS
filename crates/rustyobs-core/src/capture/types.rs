@@ -1,4 +1,4 @@
-//! Shared capture configuration and device metadata types.
+//! Shared capture configuration, device metadata, and pipeline events.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,9 @@ pub struct DisplayInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub is_primary: bool,
+    pub scale_factor_x100: u32,
+    pub refresh_hz: u32,
 }
 
 /// Metadata describing a capturable application window.
@@ -49,4 +52,13 @@ impl CaptureConfig {
         }
         Ok(())
     }
+}
+
+/// Asynchronous lifecycle events emitted by a capture backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapturePipelineEvent {
+    ResolutionChanged { width: u32, height: u32 },
+    PermissionDenied(String),
+    Error(String),
+    Stopped,
 }

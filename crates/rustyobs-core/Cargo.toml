@@ -12,7 +12,10 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+crossbeam-channel.workspace = true
+image.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
+xcap.workspace = true

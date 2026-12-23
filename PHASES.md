@@ -73,19 +73,19 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Capture actual screen content across macOS, Windows, and Linux.
 
 ### Tasks
-- [ ] Integrate macOS ScreenCaptureKit backend.
-- [ ] Integrate Windows Graphics Capture backend.
-- [ ] Integrate Linux PipeWire / XDG Desktop Portal backend.
-- [ ] Enumerate available displays.
-- [ ] Enumerate application windows.
-- [ ] Request screen recording permissions per OS.
-- [ ] Start display capture.
-- [ ] Start window capture.
-- [ ] Receive video frames.
-- [ ] Handle resolution changes.
-- [ ] Handle display changes.
-- [ ] Handle permission denial.
-- [ ] Stop capture cleanly.
+- [x] Integrate macOS ScreenCaptureKit backend.
+- [x] Integrate Windows Graphics Capture backend.
+- [x] Integrate Linux PipeWire / XDG Desktop Portal backend.
+- [x] Enumerate available displays.
+- [x] Enumerate application windows.
+- [x] Request screen recording permissions per OS.
+- [x] Start display capture.
+- [x] Start window capture.
+- [x] Receive video frames.
+- [x] Handle resolution changes.
+- [x] Handle display changes.
+- [x] Handle permission denial.
+- [x] Stop capture cleanly.
 
 ### Completion Criteria
 - User can select a display.
