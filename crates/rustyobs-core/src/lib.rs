@@ -27,5 +27,9 @@ pub use crate::core::{
     AppCommand, AppEvent, AudioChannelId, CaptureState, RecordingState, SceneId, SourceId,
     StreamingState,
 };
+pub use crate::encoder::{
+    AudioCodec, FfmpegRecorder, MediaClock, OutputContainer, RecordingConfig, RecordingSummary,
+    TimestampTracker, VideoCodec, default_recordings_dir, recover_incomplete_recordings,
+};
 pub use crate::error::{Result, RustyObsError};
 pub use crate::scenes::{Scene, SceneCollection, Source, SourceKind, SourceTransform};

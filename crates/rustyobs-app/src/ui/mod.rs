@@ -19,6 +19,10 @@ use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo, WindowInfo,
     XcapCaptureBackend,
 };
+use rustyobs_core::encoder::{
+    FfmpegRecorder, OutputContainer, RecordingConfig, default_recordings_dir,
+    recover_incomplete_recordings,
+};
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::{
     AppCommand, AppState, CaptureState, RecordingState, SceneId, SourceId, SourceKind,
@@ -46,6 +50,8 @@ pub(crate) struct StudioView {
     state: AppState,
     capture_backend: XcapCaptureBackend,
     audio_engine: CpalAudioEngine,
+    recorder: Option<FfmpegRecorder>,
+    recording_container: OutputContainer,
     displays: Vec<DisplayInfo>,
     windows: Vec<WindowInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
@@ -76,10 +82,20 @@ impl StudioView {
             .or_else(|| displays.first())
             .map(|d| CaptureTarget::Display { display_id: d.id });
 
+        let rec_dir = default_recordings_dir();
+        let status_message = match recover_incomplete_recordings(&rec_dir) {
+            Ok(recovered) if !recovered.is_empty() => {
+                format!("Recovered {} incomplete recording(s)", recovered.len())
+            }
+            _ => "Ready".to_owned(),
+        };
+
         Self {
             state,
             capture_backend,
             audio_engine,
+            recorder: None,
+            recording_container: OutputContainer::Mkv,
             displays,
             windows,
             audio_devices,
@@ -92,7 +108,7 @@ impl StudioView {
             scene_counter: 2,
             source_counter: 1,
             rename_cursor: 0,
-            status_message: "Ready".to_owned(),
+            status_message,
         }
     }
 
@@ -224,8 +240,16 @@ impl StudioView {
                     .await;
 
                 let keep_running = this.update(cx, |view, cx| {
-                    while view.audio_engine.try_recv_mic_buffer().is_some() {}
-                    while view.audio_engine.try_recv_system_buffer().is_some() {}
+                    while let Some(buf) = view.audio_engine.try_recv_mic_buffer() {
+                        if let Some(ref recorder) = view.recorder {
+                            recorder.push_audio_buffer(buf);
+                        }
+                    }
+                    while let Some(buf) = view.audio_engine.try_recv_system_buffer() {
+                        if let Some(ref recorder) = view.recorder {
+                            recorder.push_audio_buffer(buf);
+                        }
+                    }
 
                     while let Some(event) = view.audio_engine.try_recv_event() {
                         match event {
@@ -349,6 +373,9 @@ impl StudioView {
                     }
 
                     if let Some(mut frame) = view.capture_backend.try_recv_frame() {
+                        if let Some(ref mut recorder) = view.recorder {
+                            recorder.push_video_frame(frame.clone());
+                        }
                         frame.convert_rgba_to_bgra_in_place();
                         if let Some(rgba) =
                             image::RgbaImage::from_raw(frame.width, frame.height, frame.bytes)
@@ -1443,12 +1470,106 @@ impl StudioView {
         )
     }
 
+    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.state.recording_state == RecordingState::Recording {
+            if let Some(recorder) = self.recorder.take() {
+                match recorder.stop() {
+                    Ok(summary) => {
+                        self.status_message = format!(
+                            "Saved {} ({} frames, {} KB)",
+                            summary.output_path.display(),
+                            summary.frames_encoded,
+                            summary.bytes_written / 1024
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "recording stop failed");
+                        self.status_message = err.to_string();
+                    }
+                }
+            }
+            self.dispatch(AppCommand::StopRecording, "Recording stopped", cx);
+            return;
+        }
+
+        // Ensure capture is active so live video frames flow into the recorder.
+        if self.state.capture_state != CaptureState::Active {
+            self.start_capture_session(cx);
+            if self.state.capture_state != CaptureState::Active {
+                return;
+            }
+        }
+
+        let metrics = self.capture_backend.metrics();
+        let (width, height) = if metrics.last_width > 0 && metrics.last_height > 0 {
+            (metrics.last_width, metrics.last_height)
+        } else {
+            (
+                self.state.config.canvas_width,
+                self.state.config.canvas_height,
+            )
+        };
+
+        let include_audio =
+            self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
+        let rec_config = RecordingConfig {
+            container: self.recording_container,
+            width,
+            height,
+            fps: self.state.config.fps.clamp(1, 60),
+            include_audio,
+            ..RecordingConfig::default()
+        };
+
+        match FfmpegRecorder::start(rec_config, width, height) {
+            Ok(recorder) => {
+                self.recorder = Some(recorder);
+                self.dispatch(AppCommand::StartRecording, "Recording started", cx);
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start recording");
+                self.status_message = err.to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_container(&mut self, cx: &mut Context<Self>) {
+        if self.state.recording_state == RecordingState::Recording {
+            self.status_message = "Stop recording before changing container format".to_owned();
+            cx.notify();
+            return;
+        }
+        self.recording_container = match self.recording_container {
+            OutputContainer::Mkv => OutputContainer::Mp4,
+            OutputContainer::Mp4 => OutputContainer::Mkv,
+        };
+        self.status_message = format!(
+            "Recording container set to {}",
+            self.recording_container.extension().to_uppercase()
+        );
+        cx.notify();
+    }
+
     fn render_controls_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_recording = self.state.recording_state == RecordingState::Recording;
         let is_streaming = self.state.streaming_state == StreamingState::Live;
         let is_capturing = self.state.capture_state == CaptureState::Active;
+        let container_label = match self.recording_container {
+            OutputContainer::Mkv => "Format: MKV",
+            OutputContainer::Mp4 => "Format: MP4",
+        };
 
-        panel_shell("Controls", None).child(
+        let header_actions = action_button(
+            "ctrl-format",
+            container_label,
+            theme::BG_PANEL,
+            |this, cx| this.toggle_container(cx),
+            cx,
+        )
+        .into_any_element();
+
+        panel_shell("Controls", Some(header_actions)).child(
             div()
                 .flex()
                 .flex_col()
@@ -1464,14 +1585,7 @@ impl StudioView {
                     },
                     is_recording,
                     theme::STATUS_RECORDING,
-                    |this, cx| {
-                        let cmd = if this.state.recording_state == RecordingState::Recording {
-                            AppCommand::StopRecording
-                        } else {
-                            AppCommand::StartRecording
-                        };
-                        this.dispatch(cmd, "Toggled recording", cx);
-                    },
+                    |this, cx| this.toggle_recording(cx),
                     cx,
                 ))
                 .child(control_button(

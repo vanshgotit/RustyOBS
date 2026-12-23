@@ -147,17 +147,17 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Produce playable video recordings.
 
 ### Tasks
-- [ ] Implement media pipeline.
-- [ ] Synchronize audio and video.
-- [ ] Implement timestamp management.
-- [ ] Integrate FFmpeg encoding/muxing.
-- [ ] Support H.264 encoding.
-- [ ] Support AAC audio.
-- [ ] Support MP4 output.
-- [ ] Support MKV output.
-- [ ] Implement recording configuration.
-- [ ] Implement recording file management.
-- [ ] Implement recording recovery strategy.
+- [x] Implement media pipeline.
+- [x] Synchronize audio and video.
+- [x] Implement timestamp management.
+- [x] Integrate FFmpeg encoding/muxing.
+- [x] Support H.264 encoding.
+- [x] Support AAC audio.
+- [x] Support MP4 output.
+- [x] Support MKV output.
+- [x] Implement recording configuration.
+- [x] Implement recording file management.
+- [x] Implement recording recovery strategy.
 
 ### Completion Criteria
 - User can start recording.

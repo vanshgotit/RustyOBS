@@ -4,6 +4,10 @@ use rustyobs_core::audio::{
     AudioBuffer, AudioRingBuffer, CpalAudioEngine, compute_peak_percent, resample_linear,
 };
 use rustyobs_core::capture::{CaptureConfig, CaptureManager, CaptureTarget, XcapCaptureBackend};
+use rustyobs_core::encoder::{
+    FfmpegRecorder, MediaClock, OutputContainer, RecordingConfig, RecordingSessionFiles,
+    TimestampTracker, find_ffmpeg_binary, recover_incomplete_recordings,
+};
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFrame};
 use rustyobs_core::{
@@ -469,4 +473,91 @@ fn audio_ring_buffer_resampling_and_metering() {
     assert!(!engine.is_mic_active());
     assert!(!engine.is_system_active());
     assert_eq!(engine.mic_peak_raw(), 0);
+}
+
+#[test]
+fn media_clock_av_sync_and_recording_recovery() {
+    let pts0 = MediaClock::pts_for_frame(0, 30);
+    let pts1 = MediaClock::pts_for_frame(1, 30);
+    assert_eq!(pts0, 0);
+    assert_eq!(pts1, 33_333_333);
+    assert!(MediaClock::is_within_tolerance(
+        100_000_000,
+        115_000_000,
+        20
+    ));
+    assert!(!MediaClock::is_within_tolerance(
+        100_000_000,
+        150_000_000,
+        20
+    ));
+
+    let mut tracker = TimestampTracker::default();
+    assert_eq!(tracker.record_video_pts(100), 100);
+    assert_eq!(tracker.record_video_pts(90), 101);
+    assert_eq!(tracker.video_frames_encoded, 2);
+
+    let cfg = RecordingConfig {
+        video_bitrate_kbps: 50,
+        ..RecordingConfig::default()
+    };
+    assert!(matches!(
+        cfg.validate().unwrap_err(),
+        RustyObsError::InvalidConfiguration(_)
+    ));
+
+    // Recording file prepare, finalize, and crash-recovery test.
+    let temp_dir = std::env::temp_dir().join(format!("rustyobs_rec_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let session = RecordingSessionFiles::prepare(&temp_dir, OutputContainer::Mkv).unwrap();
+    std::fs::write(&session.part_path, b"partial-mkv-bytes").unwrap();
+    let finalized = session.finalize().unwrap();
+    assert!(finalized.exists());
+
+    // Simulate a crashed .mp4.part file and recover it.
+    let crashed_part = temp_dir.join("rustyobs_crashed.mp4.part");
+    std::fs::write(&crashed_part, b"moof-mdat-bytes").unwrap();
+    let recovered = recover_incomplete_recordings(&temp_dir).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].to_string_lossy().ends_with(".recovered.mp4"));
+
+    // End-to-end FFmpeg H.264 + AAC MKV encoding test when ffmpeg is installed.
+    if find_ffmpeg_binary().is_ok() {
+        let rec_cfg = RecordingConfig {
+            output_dir: temp_dir.clone(),
+            container: OutputContainer::Mkv,
+            width: 64,
+            height: 64,
+            fps: 30,
+            video_bitrate_kbps: 500,
+            audio_bitrate_kbps: 96,
+            include_audio: true,
+            ..RecordingConfig::default()
+        };
+        let mut recorder = FfmpegRecorder::start(rec_cfg, 64, 64).unwrap();
+        let frame_bytes = vec![128_u8; 64 * 64 * 4];
+        for i in 0..8 {
+            recorder.push_video_frame(CapturedFrame {
+                width: 64,
+                height: 64,
+                timestamp_ns: i * 33_333_333,
+                format: PixelFormat::Rgba8,
+                bytes: frame_bytes.clone(),
+            });
+            recorder.push_audio_buffer(AudioBuffer {
+                samples: vec![0.05_f32; 1600 * 2],
+                sample_rate_hz: 48_000,
+                channels: 2,
+                timestamp_ns: i * 33_333_333,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let summary = recorder.stop().unwrap();
+        assert!(summary.output_path.exists());
+        assert!(summary.bytes_written > 0);
+        assert!(summary.frames_encoded >= 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }
