@@ -1,0 +1,183 @@
+//! Core domain identifiers, lifecycle states, commands, and events.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::error::{Result, RustyObsError};
+
+/// Strongly-typed identifier for a [`crate::scenes::Scene`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct SceneId(String);
+
+impl SceneId {
+    /// Creates a new scene identifier from a non-empty string.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the identifier as a string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SceneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Strongly-typed identifier for a [`crate::scenes::Source`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct SourceId(String);
+
+impl SourceId {
+    /// Creates a new source identifier from a non-empty string.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the identifier as a string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Lifecycle state of the screen/window capture subsystem.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureState {
+    #[default]
+    Idle,
+    Starting,
+    Active,
+    Stopping,
+}
+
+/// Lifecycle state of the recording pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordingState {
+    #[default]
+    Stopped,
+    Starting,
+    Recording,
+    Stopping,
+}
+
+/// Lifecycle state of the live streaming pipeline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamingState {
+    #[default]
+    Offline,
+    Connecting,
+    Live,
+    Stopping,
+}
+
+/// Explicit commands dispatched from the UI or automation into [`crate::AppState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppCommand {
+    StartCapture,
+    StopCapture,
+    StartRecording,
+    StopRecording,
+    StartStreaming,
+    StopStreaming,
+    SelectScene {
+        scene_id: SceneId,
+    },
+    CreateScene {
+        name: String,
+    },
+    DeleteScene {
+        scene_id: SceneId,
+    },
+    RenameScene {
+        scene_id: SceneId,
+        name: String,
+    },
+    ReorderScene {
+        scene_id: SceneId,
+        new_index: usize,
+    },
+    AddSource {
+        scene_id: SceneId,
+        name: String,
+    },
+    RemoveSource {
+        scene_id: SceneId,
+        source_id: SourceId,
+    },
+    SetSourceEnabled {
+        scene_id: SceneId,
+        source_id: SourceId,
+        enabled: bool,
+    },
+    ReorderSource {
+        scene_id: SceneId,
+        source_id: SourceId,
+        new_index: usize,
+    },
+}
+
+/// Structured events emitted after [`crate::AppState`] processes a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    CaptureStarted,
+    CaptureStopped,
+    RecordingStarted,
+    RecordingStopped,
+    StreamingStarted,
+    StreamingStopped,
+    ActiveSceneChanged {
+        scene_id: SceneId,
+    },
+    SceneCreated {
+        scene_id: SceneId,
+        name: String,
+    },
+    SceneDeleted {
+        scene_id: SceneId,
+    },
+    SceneRenamed {
+        scene_id: SceneId,
+        name: String,
+    },
+    SceneReordered {
+        scene_id: SceneId,
+        new_index: usize,
+    },
+    SourceAdded {
+        scene_id: SceneId,
+        source_id: SourceId,
+        name: String,
+    },
+    SourceRemoved {
+        scene_id: SceneId,
+        source_id: SourceId,
+    },
+    SourceEnabledChanged {
+        scene_id: SceneId,
+        source_id: SourceId,
+        enabled: bool,
+    },
+    SourceReordered {
+        scene_id: SceneId,
+        source_id: SourceId,
+        new_index: usize,
+    },
+}

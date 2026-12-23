@@ -1,0 +1,28 @@
+[package]
+name = "rustyobs-app"
+description = "Native GPUI desktop application for rustyOBS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rustyobs"
+path = "src/main.rs"
+
+[features]
+default = ["runtime-shaders"]
+# Compiles GPUI Metal shaders at startup instead of requiring full Xcode's offline `metal` CLI.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+rustyobs-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,206 @@
+//! Centralized application state and command orchestration.
+
+use crate::config::AppConfig;
+use crate::core::{AppCommand, AppEvent, CaptureState, RecordingState, StreamingState};
+use crate::error::{Result, RustyObsError};
+use crate::scenes::SceneCollection;
+
+/// Single source of truth for rustyOBS application state.
+///
+/// Kept independent of GPUI so state transitions can be unit tested directly
+/// without initializing a window or graphics context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub scenes: SceneCollection,
+    pub capture_state: CaptureState,
+    pub recording_state: RecordingState,
+    pub streaming_state: StreamingState,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new(AppConfig::default())
+    }
+}
+
+impl AppState {
+    /// Creates a new application state initialized with `config` and a default scene.
+    #[must_use]
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            config,
+            scenes: SceneCollection::default(),
+            capture_state: CaptureState::Idle,
+            recording_state: RecordingState::Stopped,
+            streaming_state: StreamingState::Offline,
+        }
+    }
+
+    /// Processes a single [`AppCommand`], updating state atomically and returning
+    /// any emitted [`AppEvent`]s.
+    ///
+    /// Note: Phase 0 updates state transitions synchronously in memory; later phases
+    /// will coordinate real capture, encoding, and streaming workers off the UI thread.
+    pub fn apply(&mut self, command: AppCommand) -> Result<Vec<AppEvent>> {
+        match command {
+            AppCommand::StartCapture => {
+                if self.capture_state != CaptureState::Idle {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot start capture from {:?}",
+                        self.capture_state
+                    )));
+                }
+                self.capture_state = CaptureState::Active;
+                tracing::debug!(state = ?self.capture_state, "capture started");
+                Ok(vec![AppEvent::CaptureStarted])
+            }
+            AppCommand::StopCapture => {
+                if self.capture_state != CaptureState::Active {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot stop capture from {:?}",
+                        self.capture_state
+                    )));
+                }
+                self.capture_state = CaptureState::Idle;
+                tracing::debug!(state = ?self.capture_state, "capture stopped");
+                Ok(vec![AppEvent::CaptureStopped])
+            }
+            AppCommand::StartRecording => {
+                if self.recording_state != RecordingState::Stopped {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot start recording from {:?}",
+                        self.recording_state
+                    )));
+                }
+                self.recording_state = RecordingState::Recording;
+                tracing::debug!(state = ?self.recording_state, "recording started");
+                Ok(vec![AppEvent::RecordingStarted])
+            }
+            AppCommand::StopRecording => {
+                if self.recording_state != RecordingState::Recording {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot stop recording from {:?}",
+                        self.recording_state
+                    )));
+                }
+                self.recording_state = RecordingState::Stopped;
+                tracing::debug!(state = ?self.recording_state, "recording stopped");
+                Ok(vec![AppEvent::RecordingStopped])
+            }
+            AppCommand::StartStreaming => {
+                if self.streaming_state != StreamingState::Offline {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot start streaming from {:?}",
+                        self.streaming_state
+                    )));
+                }
+                self.streaming_state = StreamingState::Live;
+                tracing::debug!(state = ?self.streaming_state, "streaming started");
+                Ok(vec![AppEvent::StreamingStarted])
+            }
+            AppCommand::StopStreaming => {
+                if self.streaming_state != StreamingState::Live {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot stop streaming from {:?}",
+                        self.streaming_state
+                    )));
+                }
+                self.streaming_state = StreamingState::Offline;
+                tracing::debug!(state = ?self.streaming_state, "streaming stopped");
+                Ok(vec![AppEvent::StreamingStopped])
+            }
+            AppCommand::SelectScene { scene_id } => {
+                self.scenes.set_active_scene(&scene_id)?;
+                Ok(vec![AppEvent::ActiveSceneChanged { scene_id }])
+            }
+            AppCommand::CreateScene { name } => {
+                let scene_id = self.scenes.create_scene(name.clone())?;
+                let stored_name = self
+                    .scenes
+                    .get(&scene_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or(name);
+                Ok(vec![AppEvent::SceneCreated {
+                    scene_id,
+                    name: stored_name,
+                }])
+            }
+            AppCommand::DeleteScene { scene_id } => {
+                let prev_active = self.scenes.active_scene_id().cloned();
+                self.scenes.delete_scene(&scene_id)?;
+                let mut events = vec![AppEvent::SceneDeleted { scene_id }];
+                if self.scenes.active_scene_id() != prev_active.as_ref()
+                    && let Some(active) = self.scenes.active_scene_id()
+                {
+                    events.push(AppEvent::ActiveSceneChanged {
+                        scene_id: active.clone(),
+                    });
+                }
+                Ok(events)
+            }
+            AppCommand::RenameScene { scene_id, name } => {
+                let updated = self.scenes.rename_scene(&scene_id, name)?;
+                Ok(vec![AppEvent::SceneRenamed {
+                    scene_id,
+                    name: updated,
+                }])
+            }
+            AppCommand::ReorderScene {
+                scene_id,
+                new_index,
+            } => {
+                let target = self.scenes.reorder_scene(&scene_id, new_index)?;
+                Ok(vec![AppEvent::SceneReordered {
+                    scene_id,
+                    new_index: target,
+                }])
+            }
+            AppCommand::AddSource { scene_id, name } => {
+                let (source_id, stored_name) = self.scenes.add_source(&scene_id, name)?;
+                Ok(vec![AppEvent::SourceAdded {
+                    scene_id,
+                    source_id,
+                    name: stored_name,
+                }])
+            }
+            AppCommand::RemoveSource {
+                scene_id,
+                source_id,
+            } => {
+                self.scenes.remove_source(&scene_id, &source_id)?;
+                Ok(vec![AppEvent::SourceRemoved {
+                    scene_id,
+                    source_id,
+                }])
+            }
+            AppCommand::SetSourceEnabled {
+                scene_id,
+                source_id,
+                enabled,
+            } => {
+                self.scenes
+                    .set_source_enabled(&scene_id, &source_id, enabled)?;
+                Ok(vec![AppEvent::SourceEnabledChanged {
+                    scene_id,
+                    source_id,
+                    enabled,
+                }])
+            }
+            AppCommand::ReorderSource {
+                scene_id,
+                source_id,
+                new_index,
+            } => {
+                let target = self
+                    .scenes
+                    .reorder_source(&scene_id, &source_id, new_index)?;
+                Ok(vec![AppEvent::SourceReordered {
+                    scene_id,
+                    source_id,
+                    new_index: target,
+                }])
+            }
+        }
+    }
+}

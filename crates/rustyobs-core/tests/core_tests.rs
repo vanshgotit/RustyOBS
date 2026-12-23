@@ -1,0 +1,276 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use rustyobs_core::capture::{CaptureConfig, CaptureTarget};
+use rustyobs_core::video::{PixelFormat, VideoFrame};
+use rustyobs_core::{
+    AppCommand, AppConfig, AppEvent, AppState, CaptureState, RecordingState, RustyObsError,
+    SceneId, SourceId, StreamingState,
+};
+
+#[test]
+fn default_app_state_has_active_scene_and_idle_pipelines() {
+    let state = AppState::default();
+    assert_eq!(state.scenes.len(), 1);
+    assert!(state.scenes.active_scene().is_some());
+    assert_eq!(state.capture_state, CaptureState::Idle);
+    assert_eq!(state.recording_state, RecordingState::Stopped);
+    assert_eq!(state.streaming_state, StreamingState::Offline);
+}
+
+#[test]
+fn lifecycle_transitions_and_invalid_transitions() {
+    let mut state = AppState::default();
+
+    // Capture
+    let err = state.apply(AppCommand::StopCapture).unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidStateTransition(_)));
+    assert_eq!(
+        state.apply(AppCommand::StartCapture).unwrap(),
+        vec![AppEvent::CaptureStarted]
+    );
+    assert_eq!(state.capture_state, CaptureState::Active);
+    let err = state.apply(AppCommand::StartCapture).unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidStateTransition(_)));
+    assert_eq!(
+        state.apply(AppCommand::StopCapture).unwrap(),
+        vec![AppEvent::CaptureStopped]
+    );
+    assert_eq!(state.capture_state, CaptureState::Idle);
+
+    // Recording
+    let err = state.apply(AppCommand::StopRecording).unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidStateTransition(_)));
+    assert_eq!(
+        state.apply(AppCommand::StartRecording).unwrap(),
+        vec![AppEvent::RecordingStarted]
+    );
+    assert_eq!(state.recording_state, RecordingState::Recording);
+    assert_eq!(
+        state.apply(AppCommand::StopRecording).unwrap(),
+        vec![AppEvent::RecordingStopped]
+    );
+    assert_eq!(state.recording_state, RecordingState::Stopped);
+
+    // Streaming
+    let err = state.apply(AppCommand::StopStreaming).unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidStateTransition(_)));
+    assert_eq!(
+        state.apply(AppCommand::StartStreaming).unwrap(),
+        vec![AppEvent::StreamingStarted]
+    );
+    assert_eq!(state.streaming_state, StreamingState::Live);
+    assert_eq!(
+        state.apply(AppCommand::StopStreaming).unwrap(),
+        vec![AppEvent::StreamingStopped]
+    );
+    assert_eq!(state.streaming_state, StreamingState::Offline);
+}
+
+#[test]
+fn scene_crud_reorder_and_last_scene_guard() {
+    let mut state = AppState::default();
+    let initial_id = state.scenes.active_scene_id().unwrap().clone();
+
+    // Cannot delete the last remaining scene.
+    let err = state
+        .apply(AppCommand::DeleteScene {
+            scene_id: initial_id.clone(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidConfiguration(_)));
+
+    // Empty/whitespace names are rejected.
+    let err = state
+        .apply(AppCommand::CreateScene {
+            name: "   ".to_owned(),
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidConfiguration(_)));
+
+    // Create second scene and trim whitespace.
+    let events = state
+        .apply(AppCommand::CreateScene {
+            name: "  Gaming  ".to_owned(),
+        })
+        .unwrap();
+    let gaming_id = match &events[0] {
+        AppEvent::SceneCreated { scene_id, name } => {
+            assert_eq!(name, "Gaming");
+            scene_id.clone()
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    // Rename scene.
+    let events = state
+        .apply(AppCommand::RenameScene {
+            scene_id: gaming_id.clone(),
+            name: "Live Gameplay".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![AppEvent::SceneRenamed {
+            scene_id: gaming_id.clone(),
+            name: "Live Gameplay".to_owned()
+        }]
+    );
+
+    // Reorder Gaming before initial scene.
+    state
+        .apply(AppCommand::ReorderScene {
+            scene_id: gaming_id.clone(),
+            new_index: 0,
+        })
+        .unwrap();
+    assert_eq!(state.scenes.scenes()[0].id, gaming_id);
+    assert_eq!(state.scenes.scenes()[1].id, initial_id);
+
+    // Select Gaming, then delete it; active scene falls back to initial_id.
+    state
+        .apply(AppCommand::SelectScene {
+            scene_id: gaming_id.clone(),
+        })
+        .unwrap();
+    let events = state
+        .apply(AppCommand::DeleteScene {
+            scene_id: gaming_id,
+        })
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(state.scenes.active_scene_id(), Some(&initial_id));
+
+    // Selecting missing scene errors.
+    let err = state
+        .apply(AppCommand::SelectScene {
+            scene_id: SceneId::new("missing"),
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::SceneNotFound(_)));
+}
+
+#[test]
+fn source_crud_toggle_and_reorder() {
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+
+    let events = state
+        .apply(AppCommand::AddSource {
+            scene_id: scene_id.clone(),
+            name: "Display 1".to_owned(),
+        })
+        .unwrap();
+    let s1 = match &events[0] {
+        AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    let events = state
+        .apply(AppCommand::AddSource {
+            scene_id: scene_id.clone(),
+            name: "Microphone".to_owned(),
+        })
+        .unwrap();
+    let s2 = match &events[0] {
+        AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    // Disable s1.
+    state
+        .apply(AppCommand::SetSourceEnabled {
+            scene_id: scene_id.clone(),
+            source_id: s1.clone(),
+            enabled: false,
+        })
+        .unwrap();
+    assert!(!state.scenes.active_scene().unwrap().sources[0].enabled);
+
+    // Reorder s2 to front.
+    state
+        .apply(AppCommand::ReorderSource {
+            scene_id: scene_id.clone(),
+            source_id: s2.clone(),
+            new_index: 0,
+        })
+        .unwrap();
+    assert_eq!(state.scenes.active_scene().unwrap().sources[0].id, s2);
+    assert_eq!(state.scenes.active_scene().unwrap().sources[1].id, s1);
+
+    // Remove s1.
+    state
+        .apply(AppCommand::RemoveSource {
+            scene_id: scene_id.clone(),
+            source_id: s1,
+        })
+        .unwrap();
+    assert_eq!(state.scenes.active_scene().unwrap().sources.len(), 1);
+
+    // Removing missing source fails with typed error.
+    let err = state
+        .apply(AppCommand::RemoveSource {
+            scene_id,
+            source_id: SourceId::new("missing"),
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::SourceNotFound(_)));
+}
+
+#[test]
+fn config_toml_roundtrip_and_validation() {
+    let config = AppConfig::default();
+    let encoded = config.to_toml_string().unwrap();
+    let decoded = AppConfig::from_toml_str(&encoded).unwrap();
+    assert_eq!(config, decoded);
+
+    let invalid = AppConfig {
+        canvas_width: 0,
+        ..AppConfig::default()
+    };
+    assert!(matches!(
+        invalid.validate().unwrap_err(),
+        RustyObsError::InvalidConfiguration(_)
+    ));
+
+    let bad_toml = "canvas_width = 1920\ncanvas_height = 1080\nfps = 0\ncontainer = \"Mkv\"\n";
+    assert!(matches!(
+        AppConfig::from_toml_str(bad_toml).unwrap_err(),
+        RustyObsError::InvalidConfiguration(_)
+    ));
+}
+
+#[test]
+fn capture_and_video_validation() {
+    let valid_capture = CaptureConfig {
+        target: CaptureTarget::Display { display_id: 1 },
+        target_fps: 60,
+        show_cursor: true,
+    };
+    assert!(valid_capture.validate().is_ok());
+
+    let bad_capture = CaptureConfig {
+        target_fps: 0,
+        ..valid_capture
+    };
+    assert!(matches!(
+        bad_capture.validate().unwrap_err(),
+        RustyObsError::InvalidConfiguration(_)
+    ));
+
+    let valid_frame = VideoFrame {
+        width: 1920,
+        height: 1080,
+        timestamp_ns: 16_666_666,
+        format: PixelFormat::Bgra8,
+    };
+    assert!(valid_frame.validate().is_ok());
+
+    let bad_frame = VideoFrame {
+        height: 0,
+        ..valid_frame
+    };
+    assert!(matches!(
+        bad_frame.validate().unwrap_err(),
+        RustyObsError::UnsupportedFormat(_)
+    ));
+}
