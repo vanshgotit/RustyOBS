@@ -23,8 +23,8 @@ rustyOBS aims to bring these capabilities together in a clean, modern applicatio
 ## Current Status
 
 **Version:** 0.1.0  
-**Status:** Initial development  
-**Primary platform:** macOS  
+**Status:** Active development (Phase 1 — Studio UI)  
+**Target platforms:** macOS, Windows, and Linux (developed simultaneously)  
 **UI framework:** GPUI  
 **Language:** Rust
 
@@ -69,9 +69,9 @@ This project is under active development. Features listed in future milestones a
 |---|---|
 | Programming language | Rust |
 | Desktop UI | GPUI |
-| Graphics | Metal on macOS |
-| Screen capture | Native macOS APIs / Rust capture abstractions |
-| Audio capture | Core Audio / CPAL |
+| Graphics | Metal (macOS), DirectX (Windows), Vulkan (Linux) via GPUI |
+| Screen capture | ScreenCaptureKit (macOS), Windows Graphics Capture (Windows), PipeWire / XDG Desktop Portal (Linux) |
+| Audio capture | Core Audio (macOS), WASAPI (Windows), PipeWire / PulseAudio (Linux) via CPAL / native APIs |
 | Video encoding | FFmpeg initially |
 | Audio processing | Custom Rust audio pipeline |
 | Async runtime | Tokio where needed |
@@ -119,11 +119,10 @@ rustyOBS/
 
 ### Requirements
 
-- macOS
-- Xcode
-- Xcode Command Line Tools
-- Rust stable
-- Cargo
+- **All platforms:** Rust stable, Cargo
+- **macOS:** Xcode Command Line Tools (full Xcode optional when using default `runtime-shaders` feature)
+- **Windows:** Visual Studio Build Tools (MSVC toolchain) & Windows SDK
+- **Linux:** C/C++ build tools and Wayland/X11/Vulkan development libraries (`libwayland-dev`, `libxkbcommon-dev`, `libxcb-shape0-dev`, `libxcb-xfixes0-dev`, `libfontconfig1-dev`, `libvulkan-dev`)
 
 Install Rust:
 
@@ -138,7 +137,7 @@ Install Xcode Command Line Tools:
 xcode-select --install
 ```
 
-Ensure Xcode is selected:
+Ensure Xcode is selected (macOS, only needed if using full Xcode):
 
 ```bash
 sudo xcode-select --switch \

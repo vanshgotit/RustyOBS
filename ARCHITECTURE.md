@@ -164,7 +164,7 @@ capture/
     └── linux.rs
 ```
 
-macOS implementation will initially use ScreenCaptureKit.
+Planned capture backends: ScreenCaptureKit (macOS), Windows Graphics Capture (Windows), and PipeWire / XDG Desktop Portal (Linux).
 
 ### audio/
 
@@ -434,15 +434,13 @@ Zero-copy behavior should be treated as an optimization goal, not an assumption.
 
 ## 9. Platform Strategy
 
-Initial target: macOS.
+First-class simultaneous targets:
 
-Future targets:
-- Windows
-- Linux
+- **macOS** (ScreenCaptureKit, Core Audio, Metal, VideoToolbox)
+- **Windows** (Windows Graphics Capture, WASAPI, DirectX, NVENC/AMF/QSV)
+- **Linux** (PipeWire / XDG Desktop Portal, PipeWire/PulseAudio, Vulkan, VA-API/NVENC)
 
-Shared modules should remain platform-independent wherever possible.
-
-Platform-specific APIs must be isolated behind internal interfaces.
+Shared modules (`rustyobs-core`, `ui/`) remain platform-independent. Platform-specific APIs are isolated behind internal traits and `#[cfg(target_os = "...")]` modules so every OS builds and evolves together.
 
 ## 10. Architecture Evolution
 

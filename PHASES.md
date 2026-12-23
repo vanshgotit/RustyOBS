@@ -12,16 +12,16 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Establish the application and development infrastructure.
 
 ### Tasks
-- [ ] Initialize Rust workspace.
-- [ ] Configure Cargo dependencies.
-- [ ] Integrate GPUI.
-- [ ] Create application entry point.
-- [ ] Establish module structure.
-- [ ] Implement centralized application state.
-- [ ] Create logging infrastructure.
-- [ ] Add error handling conventions.
-- [ ] Add CI build and test workflow.
-- [ ] Create initial application window.
+- [x] Initialize Rust workspace.
+- [x] Configure Cargo dependencies.
+- [x] Integrate GPUI.
+- [x] Create application entry point.
+- [x] Establish module structure.
+- [x] Implement centralized application state.
+- [x] Create logging infrastructure.
+- [x] Add error handling conventions.
+- [x] Add CI build and test workflow.
+- [x] Create initial application window.
 
 ### Completion Criteria
 - Application compiles on macOS.
@@ -38,27 +38,27 @@ The project will be developed incrementally. Each phase must produce a working, 
 ### Tasks
 
 #### Main Window
-- [ ] Dark theme.
-- [ ] Application toolbar.
-- [ ] Preview canvas.
-- [ ] Scenes panel.
-- [ ] Sources panel.
-- [ ] Audio mixer.
-- [ ] Recording controls.
-- [ ] Status bar.
+- [x] Dark theme.
+- [x] Application toolbar.
+- [x] Preview canvas.
+- [x] Scenes panel.
+- [x] Sources panel.
+- [x] Audio mixer.
+- [x] Recording controls.
+- [x] Status bar.
 
 #### Scene Management
-- [ ] Create scene.
-- [ ] Delete scene.
-- [ ] Rename scene.
-- [ ] Switch active scene.
-- [ ] Reorder scenes.
+- [x] Create scene.
+- [x] Delete scene.
+- [x] Rename scene.
+- [x] Switch active scene.
+- [x] Reorder scenes.
 
 #### Source Management
-- [ ] Add source.
-- [ ] Remove source.
-- [ ] Enable/disable source.
-- [ ] Reorder sources.
+- [x] Add source.
+- [x] Remove source.
+- [x] Enable/disable source.
+- [x] Reorder sources.
 
 ### Completion Criteria
 - All primary panels are functional.
@@ -70,13 +70,15 @@ The project will be developed incrementally. Each phase must produce a working, 
 
 # Phase 2 — Screen Capture
 
-**Goal:** Capture actual screen content.
+**Goal:** Capture actual screen content across macOS, Windows, and Linux.
 
 ### Tasks
-- [ ] Integrate macOS ScreenCaptureKit.
+- [ ] Integrate macOS ScreenCaptureKit backend.
+- [ ] Integrate Windows Graphics Capture backend.
+- [ ] Integrate Linux PipeWire / XDG Desktop Portal backend.
 - [ ] Enumerate available displays.
 - [ ] Enumerate application windows.
-- [ ] Request screen recording permission.
+- [ ] Request screen recording permissions per OS.
 - [ ] Start display capture.
 - [ ] Start window capture.
 - [ ] Receive video frames.
@@ -118,13 +120,13 @@ The project will be developed incrementally. Each phase must produce a working, 
 
 # Phase 4 — Audio Capture
 
-**Goal:** Capture microphone and system audio.
+**Goal:** Capture microphone and system audio across macOS, Windows, and Linux.
 
 ### Tasks
 - [ ] Enumerate microphone devices.
 - [ ] Select audio input device.
 - [ ] Capture microphone audio.
-- [ ] Capture system audio on macOS.
+- [ ] Capture system audio (Core Audio on macOS, WASAPI loopback on Windows, PipeWire/PulseAudio monitor on Linux).
 - [ ] Implement audio buffering.
 - [ ] Implement audio metering.
 - [ ] Implement volume controls.
@@ -212,14 +214,14 @@ The project will be developed incrementally. Each phase must produce a working, 
 
 # Phase 8 — Hardware Acceleration
 
-**Goal:** Optimize media processing.
+**Goal:** Optimize media processing across all platforms.
 
 ### Tasks
-- [ ] Investigate VideoToolbox integration.
+- [ ] Investigate hardware encoders per OS (VideoToolbox on macOS, NVENC/AMF/QSV on Windows, VA-API/NVENC on Linux).
 - [ ] Support hardware H.264 encoding.
 - [ ] Support hardware HEVC encoding where appropriate.
 - [ ] Reduce unnecessary frame copies.
-- [ ] Optimize Metal texture transfers.
+- [ ] Optimize GPU texture transfers (Metal / DirectX / Vulkan).
 - [ ] Profile CPU and GPU usage.
 - [ ] Benchmark software vs hardware encoding.
 
@@ -255,13 +257,12 @@ The project will be developed incrementally. Each phase must produce a working, 
 
 # Phase 10 — Release and Distribution
 
-**Goal:** Prepare rustyOBS for public use.
+**Goal:** Prepare rustyOBS for public use on macOS, Windows, and Linux.
 
 ### Tasks
-- [ ] Application packaging.
-- [ ] macOS application bundle.
-- [ ] Code signing.
-- [ ] Notarization.
+- [ ] Application packaging (macOS `.app`/`.dmg`, Windows `.msi`/installer, Linux AppImage/Flatpak/deb).
+- [ ] Code signing per platform.
+- [ ] macOS notarization and Windows SmartScreen signing.
 - [ ] Crash reporting strategy.
 - [ ] Performance testing.
 - [ ] Security review.

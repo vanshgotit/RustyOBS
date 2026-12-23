@@ -3,8 +3,8 @@
 use rustyobs_core::capture::{CaptureConfig, CaptureTarget};
 use rustyobs_core::video::{PixelFormat, VideoFrame};
 use rustyobs_core::{
-    AppCommand, AppConfig, AppEvent, AppState, CaptureState, RecordingState, RustyObsError,
-    SceneId, SourceId, StreamingState,
+    AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, CaptureState, RecordingState,
+    RustyObsError, SceneId, SourceId, StreamingState,
 };
 
 #[test]
@@ -273,4 +273,60 @@ fn capture_and_video_validation() {
         bad_frame.validate().unwrap_err(),
         RustyObsError::UnsupportedFormat(_)
     ));
+}
+
+#[test]
+fn audio_mixer_volume_and_mute_controls() {
+    let mut state = AppState::default();
+    assert_eq!(state.audio_mixer.channels().len(), 2);
+
+    let desktop_id = state.audio_mixer.channels()[0].id.clone();
+
+    let events = state
+        .apply(AppCommand::SetAudioVolume {
+            channel_id: desktop_id.clone(),
+            volume_percent: 65,
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![AppEvent::AudioVolumeChanged {
+            channel_id: desktop_id.clone(),
+            volume_percent: 65,
+        }]
+    );
+    assert_eq!(state.audio_mixer.channels()[0].volume_percent, 65);
+
+    let events = state
+        .apply(AppCommand::SetAudioMuted {
+            channel_id: desktop_id.clone(),
+            muted: true,
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![AppEvent::AudioMutedChanged {
+            channel_id: desktop_id,
+            muted: true,
+        }]
+    );
+    assert!(state.audio_mixer.channels()[0].muted);
+
+    // Out-of-range volume fails.
+    let err = state
+        .apply(AppCommand::SetAudioVolume {
+            channel_id: state.audio_mixer.channels()[1].id.clone(),
+            volume_percent: 120,
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::InvalidConfiguration(_)));
+
+    // Unknown channel fails.
+    let err = state
+        .apply(AppCommand::SetAudioMuted {
+            channel_id: AudioChannelId::new("missing"),
+            muted: true,
+        })
+        .unwrap_err();
+    assert!(matches!(err, RustyObsError::DeviceUnavailable(_)));
 }

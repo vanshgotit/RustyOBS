@@ -1,6 +1,6 @@
 [package]
 name = "rustyobs-app"
-description = "Native GPUI desktop application for rustyOBS."
+description = "Cross-platform native GPUI desktop application for rustyOBS."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = ["runtime-shaders"]
-# Compiles GPUI Metal shaders at startup instead of requiring full Xcode's offline `metal` CLI.
+# Compiles GPUI Metal shaders at startup on macOS instead of requiring full Xcode's offline `metal` CLI.
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [lints]
@@ -26,3 +26,6 @@ gpui_platform.workspace = true
 rustyobs-core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }

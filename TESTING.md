@@ -101,9 +101,9 @@ Test the following application interactions:
 
 UI tests should not require actual screen recording unless specifically testing the capture integration.
 
-## 6. macOS Hardware Testing
+## 6. Cross-Platform Hardware Testing
 
-These tests require a real macOS environment.
+These tests require real desktop environments on each target OS (macOS, Windows, and Linux).
 
 ### Screen Capture
 - [ ] Screen Recording permission granted.
@@ -225,15 +225,14 @@ cargo build --release
 
 ## 10. Continuous Integration
 
-Every pull request should run:
+Every pull request should run on **macOS, Windows, and Linux** runners:
 
-1. Rust formatting.
-2. Clippy.
-3. Unit tests.
-4. Integration tests that do not require hardware.
-5. Development build.
+1. Rust formatting (`cargo fmt --all -- --check`).
+2. Clippy (`cargo clippy --workspace --all-targets -- -D warnings`).
+3. Unit and integration tests that do not require capture hardware.
+4. Workspace build.
 
-Hardware-dependent tests should run on appropriate macOS runners or be documented as manual tests.
+Hardware-dependent tests should run on dedicated OS runners or be documented as manual tests.
 
 ## 11. Bug Reporting
 

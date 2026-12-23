@@ -18,9 +18,11 @@ pub mod streaming;
 pub mod video;
 
 pub use crate::app::AppState;
+pub use crate::audio::{AudioChannel, AudioDeviceInfo, AudioMixer};
 pub use crate::config::AppConfig;
 pub use crate::core::{
-    AppCommand, AppEvent, CaptureState, RecordingState, SceneId, SourceId, StreamingState,
+    AppCommand, AppEvent, AudioChannelId, CaptureState, RecordingState, SceneId, SourceId,
+    StreamingState,
 };
 pub use crate::error::{Result, RustyObsError};
 pub use crate::scenes::{Scene, SceneCollection, Source};

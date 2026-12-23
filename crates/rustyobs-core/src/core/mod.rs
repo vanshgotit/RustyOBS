@@ -58,6 +58,32 @@ impl fmt::Display for SourceId {
     }
 }
 
+/// Strongly-typed identifier for an [`crate::audio::AudioChannel`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(transparent)]
+pub struct AudioChannelId(String);
+
+impl AudioChannelId {
+    /// Creates a new audio channel identifier from a string.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the identifier as a string slice.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AudioChannelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Lifecycle state of the screen/window capture subsystem.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureState {
@@ -132,6 +158,14 @@ pub enum AppCommand {
         source_id: SourceId,
         new_index: usize,
     },
+    SetAudioVolume {
+        channel_id: AudioChannelId,
+        volume_percent: u8,
+    },
+    SetAudioMuted {
+        channel_id: AudioChannelId,
+        muted: bool,
+    },
 }
 
 /// Structured events emitted after [`crate::AppState`] processes a command.
@@ -179,5 +213,13 @@ pub enum AppEvent {
         scene_id: SceneId,
         source_id: SourceId,
         new_index: usize,
+    },
+    AudioVolumeChanged {
+        channel_id: AudioChannelId,
+        volume_percent: u8,
+    },
+    AudioMutedChanged {
+        channel_id: AudioChannelId,
+        muted: bool,
     },
 }

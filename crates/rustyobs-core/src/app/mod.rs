@@ -1,5 +1,6 @@
 //! Centralized application state and command orchestration.
 
+use crate::audio::AudioMixer;
 use crate::config::AppConfig;
 use crate::core::{AppCommand, AppEvent, CaptureState, RecordingState, StreamingState};
 use crate::error::{Result, RustyObsError};
@@ -13,6 +14,7 @@ use crate::scenes::SceneCollection;
 pub struct AppState {
     pub config: AppConfig,
     pub scenes: SceneCollection,
+    pub audio_mixer: AudioMixer,
     pub capture_state: CaptureState,
     pub recording_state: RecordingState,
     pub streaming_state: StreamingState,
@@ -31,6 +33,7 @@ impl AppState {
         Self {
             config,
             scenes: SceneCollection::default(),
+            audio_mixer: AudioMixer::default(),
             capture_state: CaptureState::Idle,
             recording_state: RecordingState::Stopped,
             streaming_state: StreamingState::Offline,
@@ -200,6 +203,20 @@ impl AppState {
                     source_id,
                     new_index: target,
                 }])
+            }
+            AppCommand::SetAudioVolume {
+                channel_id,
+                volume_percent,
+            } => {
+                self.audio_mixer.set_volume(&channel_id, volume_percent)?;
+                Ok(vec![AppEvent::AudioVolumeChanged {
+                    channel_id,
+                    volume_percent,
+                }])
+            }
+            AppCommand::SetAudioMuted { channel_id, muted } => {
+                self.audio_mixer.set_muted(&channel_id, muted)?;
+                Ok(vec![AppEvent::AudioMutedChanged { channel_id, muted }])
             }
         }
     }
