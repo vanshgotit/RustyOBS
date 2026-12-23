@@ -5,6 +5,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub use crate::error::{Result, RustyObsError};
+use crate::scenes::{SourceKind, SourceTransform};
 
 /// Strongly-typed identifier for a [`crate::scenes::Scene`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -115,7 +116,7 @@ pub enum StreamingState {
 }
 
 /// Explicit commands dispatched from the UI or automation into [`crate::AppState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppCommand {
     StartCapture,
     StopCapture,
@@ -144,6 +145,12 @@ pub enum AppCommand {
         scene_id: SceneId,
         name: String,
     },
+    AddOverlaySource {
+        scene_id: SceneId,
+        name: String,
+        kind: SourceKind,
+        transform: SourceTransform,
+    },
     RemoveSource {
         scene_id: SceneId,
         source_id: SourceId,
@@ -152,6 +159,11 @@ pub enum AppCommand {
         scene_id: SceneId,
         source_id: SourceId,
         enabled: bool,
+    },
+    UpdateSourceTransform {
+        scene_id: SceneId,
+        source_id: SourceId,
+        transform: SourceTransform,
     },
     ReorderSource {
         scene_id: SceneId,
@@ -169,7 +181,7 @@ pub enum AppCommand {
 }
 
 /// Structured events emitted after [`crate::AppState`] processes a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
     CaptureStarted,
     CaptureStopped,
@@ -208,6 +220,11 @@ pub enum AppEvent {
         scene_id: SceneId,
         source_id: SourceId,
         enabled: bool,
+    },
+    SourceTransformUpdated {
+        scene_id: SceneId,
+        source_id: SourceId,
+        transform: SourceTransform,
     },
     SourceReordered {
         scene_id: SceneId,

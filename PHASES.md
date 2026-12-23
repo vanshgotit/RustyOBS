@@ -101,15 +101,15 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Display captured content in the studio preview.
 
 ### Tasks
-- [ ] Build preview renderer.
-- [ ] Display captured frames.
-- [ ] Handle aspect ratios.
-- [ ] Handle frame scaling.
-- [ ] Support source positioning.
-- [ ] Support source resizing.
-- [ ] Support multiple visual sources.
-- [ ] Implement basic compositing.
-- [ ] Integrate Metal rendering where appropriate.
+- [x] Build preview renderer.
+- [x] Display captured frames.
+- [x] Handle aspect ratios.
+- [x] Handle frame scaling.
+- [x] Support source positioning.
+- [x] Support source resizing.
+- [x] Support multiple visual sources.
+- [x] Implement basic compositing.
+- [x] Integrate Metal rendering where appropriate.
 
 ### Completion Criteria
 - Live capture appears in preview.

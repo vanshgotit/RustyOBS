@@ -18,15 +18,25 @@ use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo, WindowInfo,
     XcapCaptureBackend,
 };
+use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::{
-    AppCommand, AppState, CaptureState, RecordingState, SceneId, SourceId, StreamingState, platform,
+    AppCommand, AppState, CaptureState, RecordingState, SceneId, SourceId, SourceKind,
+    SourceTransform, StreamingState, platform,
 };
 use smallvec::smallvec;
 
 use self::panels::{action_button, control_button, panel_shell};
 
 const RENAME_PRESETS: [&str; 4] = ["Main Scene", "Screen Share", "Coding", "Presentation"];
+const OVERLAY_COLORS: [u32; 4] = [0x1d4ed8, 0x0f766e, 0x7c3aed, 0xb45309];
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+enum TransformOp {
+    Move(f32, f32),
+    Resize(f32),
+    ToggleAspect,
+    Reset,
+}
 
 /// Root GPUI view for the Studio interface.
 pub(crate) struct StudioView {
@@ -271,6 +281,46 @@ impl StudioView {
         ))
     }
 
+    fn apply_transform_op(&mut self, op: TransformOp, cx: &mut Context<Self>) {
+        let Some(scene) = self.state.scenes.active_scene() else {
+            return;
+        };
+        let Some(source_id) = self.selected_source_id.clone() else {
+            return;
+        };
+        let Some(source) = scene.sources.iter().find(|s| s.id == source_id) else {
+            return;
+        };
+
+        let mut next = source.transform;
+        match op {
+            TransformOp::Move(dx, dy) => {
+                next.x += dx;
+                next.y += dy;
+            }
+            TransformOp::Resize(delta) => {
+                next.width += delta;
+                next.height += delta;
+            }
+            TransformOp::ToggleAspect => {
+                next.preserve_aspect = !next.preserve_aspect;
+            }
+            TransformOp::Reset => {
+                next = SourceTransform::default();
+            }
+        }
+
+        self.dispatch(
+            AppCommand::UpdateSourceTransform {
+                scene_id: scene.id.clone(),
+                source_id,
+                transform: next,
+            },
+            "Updated source transform",
+            cx,
+        );
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_scene_name = self
             .state
@@ -440,20 +490,26 @@ impl StudioView {
             .children(chips)
     }
 
-    fn render_preview_canvas(&self) -> impl IntoElement {
+    fn render_preview_canvas(&self, window: &Window) -> impl IntoElement {
         let active_scene = self.state.scenes.active_scene();
         let scene_name = active_scene
             .map_or("No Active Scene", |s| s.name.as_str())
             .to_owned();
-        let enabled_sources: Vec<String> = active_scene
-            .map(|scene| {
-                scene
-                    .sources
-                    .iter()
-                    .filter(|src| src.enabled)
-                    .map(|src| src.name.clone())
-                    .collect()
-            })
+
+        let viewport = window.viewport_size();
+        let avail_w = (f32::from(viewport.width) - 48.0).max(320.0);
+        let avail_h = (f32::from(viewport.height) - 390.0).max(180.0);
+        let stage_rect = fit_aspect_ratio(
+            self.state.config.canvas_width as f32,
+            self.state.config.canvas_height as f32,
+            0.0,
+            0.0,
+            avail_w,
+            avail_h,
+        );
+
+        let layers = active_scene
+            .map(|scene| PreviewRenderer::compose_scene(scene, stage_rect.width, stage_rect.height))
             .unwrap_or_default();
 
         let metrics = self.capture_backend.metrics();
@@ -461,128 +517,137 @@ impl StudioView {
             CaptureState::Active => {
                 if metrics.last_width > 0 {
                     format!(
-                        "LIVE · {}x{} · {} frames ({} dropped)",
+                        "LIVE · {}x{} · {} frames ({} dropped) · {} layers",
                         metrics.last_width,
                         metrics.last_height,
                         metrics.frames_received,
-                        metrics.frames_dropped
+                        metrics.frames_dropped,
+                        layers.len()
                     )
                 } else {
                     "CAPTURE ACTIVE · WAITING FOR FIRST FRAME".to_owned()
                 }
             }
-            CaptureState::Idle => "PREVIEW IDLE".to_owned(),
+            CaptureState::Idle => format!("PREVIEW IDLE · {} layer(s)", layers.len()),
             CaptureState::Starting => "STARTING CAPTURE".to_owned(),
             CaptureState::Stopping => "STOPPING CAPTURE".to_owned(),
         };
 
-        let center_content = if let Some(ref preview) = self.preview_image {
+        let compositor_stage = if layers.is_empty() {
             div()
                 .flex()
-                .flex_1()
-                .w_full()
-                .min_h(px(180.0))
-                .justify_center()
-                .items_center()
-                .overflow_hidden()
-                .child(
-                    img(Arc::clone(preview))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-        } else if enabled_sources.is_empty() {
-            div()
-                .flex()
-                .flex_1()
+                .w(px(stage_rect.width))
+                .h(px(stage_rect.height))
+                .bg(rgb(theme::BG_PREVIEW_STAGE))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
                 .justify_center()
                 .items_center()
                 .text_size(px(13.0))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("Select a Display or Window above and click Start Capture.")
+                .child("Add a Capture or Overlay source below, or click Start Capture.")
         } else {
-            div()
-                .flex()
-                .flex_1()
-                .flex_wrap()
-                .gap(px(10.0))
-                .justify_center()
-                .items_center()
-                .children(enabled_sources.into_iter().map(|name| {
-                    div()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(5.0))
-                        .bg(rgb(theme::BG_ELEVATED))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_ACTIVE))
-                        .text_size(px(12.0))
-                        .text_color(rgb(theme::TEXT_PRIMARY))
-                        .child(name)
-                }))
+            let selected_id = self.selected_source_id.as_ref();
+            let mut stage = div()
+                .relative()
+                .w(px(stage_rect.width))
+                .h(px(stage_rect.height))
+                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .overflow_hidden();
+
+            for layer in layers {
+                let is_selected = selected_id == Some(&layer.source_id);
+                let border_color = if is_selected {
+                    theme::BORDER_ACTIVE
+                } else {
+                    theme::BORDER_SUBTLE
+                };
+
+                let mut layer_box = div()
+                    .absolute()
+                    .left(px(layer.bounds.x))
+                    .top(px(layer.bounds.y))
+                    .w(px(layer.bounds.width))
+                    .h(px(layer.bounds.height))
+                    .border_1()
+                    .border_color(rgb(border_color))
+                    .overflow_hidden();
+
+                match layer.kind {
+                    SourceKind::LiveCapture => {
+                        if let Some(ref preview) = self.preview_image {
+                            let fit = if layer.preserve_aspect {
+                                ObjectFit::Contain
+                            } else {
+                                ObjectFit::Fill
+                            };
+                            layer_box = layer_box
+                                .child(img(Arc::clone(preview)).size_full().object_fit(fit));
+                        } else {
+                            layer_box = layer_box
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(theme::BG_ELEVATED))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(format!("{} (Idle)", layer.name));
+                        }
+                    }
+                    SourceKind::ColorOverlay { color_hex } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(color_hex))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(layer.name);
+                    }
+                }
+
+                stage = stage.child(layer_box);
+            }
+            stage
         };
 
         div()
             .flex()
             .flex_1()
+            .flex_col()
             .w_full()
-            .p(px(12.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .gap(px(6.0))
             .bg(rgb(theme::BG_PREVIEW_STAGE))
             .justify_center()
             .items_center()
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .w_full()
-                    .h_full()
-                    .max_w(px(960.0))
-                    .bg(rgb(theme::BG_PREVIEW_CANVAS))
-                    .border_1()
-                    .border_color(rgb(if self.state.capture_state == CaptureState::Active {
-                        theme::BORDER_ACTIVE
-                    } else {
-                        theme::BORDER_SUBTLE
-                    }))
-                    .rounded(px(6.0))
-                    .p(px(12.0))
-                    .gap(px(8.0))
+                    .w(px(stage_rect.width))
+                    .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(format!("Preview Canvas · {scene_name}")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(theme::BG_ELEVATED))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(capture_badge),
-                            ),
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Preview Canvas · {scene_name}")),
                     )
-                    .child(center_content)
                     .child(
                         div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(theme::BG_ELEVATED))
                             .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!(
-                                "Output: {}x{} · {} fps · {:?}",
-                                self.state.config.canvas_width,
-                                self.state.config.canvas_height,
-                                self.state.config.fps,
-                                self.state.config.container
-                            )),
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(capture_badge),
                     ),
             )
+            .child(compositor_stage)
     }
 
     fn render_scenes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -750,13 +815,47 @@ impl StudioView {
             .gap(px(4.0))
             .child(action_button(
                 "source-add",
-                "+",
+                "+ Cap",
                 theme::BG_PANEL,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
                         let name = format!("Display Capture {}", this.source_counter);
                         this.source_counter += 1;
-                        this.dispatch(AppCommand::AddSource { scene_id, name }, "Added source", cx);
+                        this.dispatch(
+                            AppCommand::AddSource { scene_id, name },
+                            "Added capture source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-add-overlay",
+                "+ Layer",
+                theme::BG_PANEL,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let seq = this.source_counter;
+                        this.source_counter += 1;
+                        let color_hex = OVERLAY_COLORS[(seq as usize) % OVERLAY_COLORS.len()];
+                        let offset = 0.05 * ((seq % 5) as f32);
+                        this.dispatch(
+                            AppCommand::AddOverlaySource {
+                                scene_id,
+                                name: format!("Overlay {seq}"),
+                                kind: SourceKind::ColorOverlay { color_hex },
+                                transform: SourceTransform {
+                                    x: 0.60 - offset,
+                                    y: 0.65 - offset,
+                                    width: 0.35,
+                                    height: 0.25,
+                                    preserve_aspect: false,
+                                },
+                            },
+                            "Added overlay layer",
+                            cx,
+                        );
                     }
                 },
                 cx,
@@ -917,7 +1016,76 @@ impl StudioView {
                 .child("No active scene")
         };
 
-        panel_shell("Sources", Some(header_actions)).child(body)
+        let transform_bar = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(5.0))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .bg(rgb(theme::BG_ELEVATED))
+            .child(action_button(
+                "xf-left",
+                "←",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Move(-0.05, 0.0), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-right",
+                "→",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Move(0.05, 0.0), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-up",
+                "↑",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Move(0.0, -0.05), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-down",
+                "↓",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Move(0.0, 0.05), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-shrink",
+                "-Size",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Resize(-0.1), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-grow",
+                "+Size",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Resize(0.1), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-aspect",
+                "Aspect",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::ToggleAspect, cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-reset",
+                "Reset",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::Reset, cx),
+                cx,
+            ));
+
+        panel_shell("Sources", Some(header_actions))
+            .child(body)
+            .child(transform_bar)
     }
 
     fn render_audio_mixer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1180,7 +1348,7 @@ impl StudioView {
 }
 
 impl gpui::Render for StudioView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -1189,7 +1357,7 @@ impl gpui::Render for StudioView {
             .text_color(rgb(theme::TEXT_PRIMARY))
             .child(self.render_toolbar(cx))
             .child(self.render_target_bar(cx))
-            .child(self.render_preview_canvas())
+            .child(self.render_preview_canvas(window))
             .child(
                 div()
                     .flex()

@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use rustyobs_core::capture::{CaptureConfig, CaptureManager, CaptureTarget, XcapCaptureBackend};
+use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFrame};
 use rustyobs_core::{
     AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, CaptureState, RecordingState,
-    RustyObsError, SceneId, SourceId, StreamingState,
+    RustyObsError, SceneId, SourceId, SourceKind, SourceTransform, StreamingState,
 };
 
 #[test]
@@ -366,4 +367,67 @@ fn capture_backend_stop_when_idle_is_safe() {
     assert!(backend.try_recv_frame().is_none());
     assert!(backend.try_recv_event().is_none());
     assert_eq!(backend.metrics().frames_received, 0);
+}
+
+#[test]
+fn preview_renderer_aspect_fit_and_multi_source_compositing() {
+    // 16:9 source inside a 4:3 destination should letterbox vertically.
+    let letterboxed = fit_aspect_ratio(1920.0, 1080.0, 0.0, 0.0, 800.0, 600.0);
+    assert!((letterboxed.width - 800.0).abs() < 0.01);
+    assert!((letterboxed.height - 450.0).abs() < 0.01);
+    assert!((letterboxed.y - 75.0).abs() < 0.01);
+
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+
+    state
+        .apply(AppCommand::AddSource {
+            scene_id: scene_id.clone(),
+            name: "Main Capture".to_owned(),
+        })
+        .unwrap();
+
+    let overlay_events = state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "Lower Third".to_owned(),
+            kind: SourceKind::ColorOverlay {
+                color_hex: 0x1d4ed8,
+            },
+            transform: SourceTransform {
+                x: 0.05,
+                y: 0.75,
+                width: 0.4,
+                height: 0.15,
+                preserve_aspect: false,
+            },
+        })
+        .unwrap();
+    let overlay_id = match &overlay_events[0] {
+        AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    // Transform updates clamp to normalized canvas bounds.
+    state
+        .apply(AppCommand::UpdateSourceTransform {
+            scene_id: scene_id.clone(),
+            source_id: overlay_id,
+            transform: SourceTransform {
+                x: 0.9,
+                y: 0.9,
+                width: 0.4,
+                height: 0.3,
+                preserve_aspect: true,
+            },
+        })
+        .unwrap();
+
+    let scene = state.scenes.active_scene().unwrap();
+    let layers = PreviewRenderer::compose_scene(scene, 640.0, 360.0);
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].z_index, 0);
+    assert_eq!(layers[1].z_index, 1);
+    // x clamped to 1.0 - 0.4 = 0.6 -> 0.6 * 640 = 384
+    assert!((layers[1].bounds.x - 384.0).abs() < 0.01);
 }

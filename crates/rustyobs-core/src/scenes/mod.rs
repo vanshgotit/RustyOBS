@@ -1,32 +1,103 @@
-//! Scene and source domain models and collection management.
+//! Scene and source domain models, transforms, and collection management.
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::{SceneId, SourceId};
 use crate::error::{Result, RustyObsError};
 
+/// Normalized (`0.0..=1.0`) position and size of a source within the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SourceTransform {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub preserve_aspect: bool,
+}
+
+impl Default for SourceTransform {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            preserve_aspect: true,
+        }
+    }
+}
+
+impl SourceTransform {
+    /// Clamps position and size to valid normalized canvas bounds.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        let width = self.width.clamp(0.1, 1.0);
+        let height = self.height.clamp(0.1, 1.0);
+        let x = self.x.clamp(0.0, (1.0 - width).max(0.0));
+        let y = self.y.clamp(0.0, (1.0 - height).max(0.0));
+        Self {
+            x,
+            y,
+            width,
+            height,
+            preserve_aspect: self.preserve_aspect,
+        }
+    }
+}
+
+/// Visual source kind used by the preview compositor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceKind {
+    #[default]
+    LiveCapture,
+    ColorOverlay {
+        color_hex: u32,
+    },
+}
+
 /// A visual or audio source belonging to a [`Scene`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub id: SourceId,
     pub name: String,
     pub enabled: bool,
+    pub kind: SourceKind,
+    pub transform: SourceTransform,
 }
 
 impl Source {
-    /// Creates a new enabled source.
+    /// Creates a new enabled source with full-canvas default transform.
     #[must_use]
     pub fn new(id: SourceId, name: impl Into<String>) -> Self {
         Self {
             id,
             name: name.into(),
             enabled: true,
+            kind: SourceKind::LiveCapture,
+            transform: SourceTransform::default(),
+        }
+    }
+
+    /// Creates a new enabled source with an explicit [`SourceKind`] and [`SourceTransform`].
+    #[must_use]
+    pub fn with_kind_and_transform(
+        id: SourceId,
+        name: impl Into<String>,
+        kind: SourceKind,
+        transform: SourceTransform,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            enabled: true,
+            kind,
+            transform: transform.clamped(),
         }
     }
 }
 
 /// A named collection of ordered sources.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: SceneId,
     pub name: String,
@@ -46,7 +117,7 @@ impl Scene {
 }
 
 /// Manages all scenes, deterministic ID allocation, and the active scene selection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneCollection {
     scenes: Vec<Scene>,
     active_scene_id: Option<SceneId>,
@@ -177,16 +248,37 @@ impl SceneCollection {
         Ok(target)
     }
 
-    /// Adds a new source to the specified scene.
+    /// Adds a new live-capture source to the specified scene.
     pub fn add_source(
         &mut self,
         scene_id: &SceneId,
         name: impl Into<String>,
     ) -> Result<(SourceId, String)> {
+        self.add_source_with_kind(
+            scene_id,
+            name,
+            SourceKind::LiveCapture,
+            SourceTransform::default(),
+        )
+    }
+
+    /// Adds a new source with explicit [`SourceKind`] and [`SourceTransform`].
+    pub fn add_source_with_kind(
+        &mut self,
+        scene_id: &SceneId,
+        name: impl Into<String>,
+        kind: SourceKind,
+        transform: SourceTransform,
+    ) -> Result<(SourceId, String)> {
         let trimmed = validate_name(&name.into(), "source name")?;
         let id = SourceId::new(format!("source-{}", self.next_source_seq));
         let scene = self.scene_mut(scene_id)?;
-        scene.sources.push(Source::new(id.clone(), trimmed.clone()));
+        scene.sources.push(Source::with_kind_and_transform(
+            id.clone(),
+            trimmed.clone(),
+            kind,
+            transform,
+        ));
         self.next_source_seq += 1;
         Ok((id, trimmed))
     }
@@ -218,6 +310,24 @@ impl SceneCollection {
             .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
         source.enabled = enabled;
         Ok(())
+    }
+
+    /// Updates a source's normalized transform, clamping to canvas bounds.
+    pub fn update_source_transform(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        transform: SourceTransform,
+    ) -> Result<SourceTransform> {
+        let scene = self.scene_mut(scene_id)?;
+        let source = scene
+            .sources
+            .iter_mut()
+            .find(|s| &s.id == source_id)
+            .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
+        let clamped = transform.clamped();
+        source.transform = clamped;
+        Ok(clamped)
     }
 
     /// Moves a source to `new_index` inside the specified scene in-place.

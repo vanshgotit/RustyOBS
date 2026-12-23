@@ -25,4 +25,4 @@ pub use crate::core::{
     StreamingState,
 };
 pub use crate::error::{Result, RustyObsError};
-pub use crate::scenes::{Scene, SceneCollection, Source};
+pub use crate::scenes::{Scene, SceneCollection, Source, SourceKind, SourceTransform};

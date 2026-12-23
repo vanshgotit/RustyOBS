@@ -10,7 +10,7 @@ use crate::scenes::SceneCollection;
 ///
 /// Kept independent of GPUI so state transitions can be unit tested directly
 /// without initializing a window or graphics context.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppState {
     pub config: AppConfig,
     pub scenes: SceneCollection,
@@ -167,6 +167,21 @@ impl AppState {
                     name: stored_name,
                 }])
             }
+            AppCommand::AddOverlaySource {
+                scene_id,
+                name,
+                kind,
+                transform,
+            } => {
+                let (source_id, stored_name) = self
+                    .scenes
+                    .add_source_with_kind(&scene_id, name, kind, transform)?;
+                Ok(vec![AppEvent::SourceAdded {
+                    scene_id,
+                    source_id,
+                    name: stored_name,
+                }])
+            }
             AppCommand::RemoveSource {
                 scene_id,
                 source_id,
@@ -188,6 +203,20 @@ impl AppState {
                     scene_id,
                     source_id,
                     enabled,
+                }])
+            }
+            AppCommand::UpdateSourceTransform {
+                scene_id,
+                source_id,
+                transform,
+            } => {
+                let clamped = self
+                    .scenes
+                    .update_source_transform(&scene_id, &source_id, transform)?;
+                Ok(vec![AppEvent::SourceTransformUpdated {
+                    scene_id,
+                    source_id,
+                    transform: clamped,
                 }])
             }
             AppCommand::ReorderSource {
