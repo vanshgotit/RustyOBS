@@ -123,16 +123,16 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Capture microphone and system audio across macOS, Windows, and Linux.
 
 ### Tasks
-- [ ] Enumerate microphone devices.
-- [ ] Select audio input device.
-- [ ] Capture microphone audio.
-- [ ] Capture system audio (Core Audio on macOS, WASAPI loopback on Windows, PipeWire/PulseAudio monitor on Linux).
-- [ ] Implement audio buffering.
-- [ ] Implement audio metering.
-- [ ] Implement volume controls.
-- [ ] Implement mute controls.
-- [ ] Handle device disconnection.
-- [ ] Handle sample-rate differences.
+- [x] Enumerate microphone devices.
+- [x] Select audio input device.
+- [x] Capture microphone audio.
+- [x] Capture system audio (Core Audio on macOS, WASAPI loopback on Windows, PipeWire/PulseAudio monitor on Linux).
+- [x] Implement audio buffering.
+- [x] Implement audio metering.
+- [x] Implement volume controls.
+- [x] Implement mute controls.
+- [x] Handle device disconnection.
+- [x] Handle sample-rate differences.
 
 ### Completion Criteria
 - Microphone audio is captured.

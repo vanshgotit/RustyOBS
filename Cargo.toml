@@ -33,6 +33,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 
 # Capture & real-time bounded media channels
+cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 image = { version = "0.25.9", default-features = false }
 smallvec = "1.16.7"

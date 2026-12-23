@@ -14,6 +14,7 @@ use gpui::{
     ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     px, rgb,
 };
+use rustyobs_core::audio::{AudioCaptureEvent, AudioDeviceInfo, CpalAudioEngine};
 use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo, WindowInfo,
     XcapCaptureBackend,
@@ -30,6 +31,8 @@ use self::panels::{action_button, control_button, panel_shell};
 const RENAME_PRESETS: [&str; 4] = ["Main Scene", "Screen Share", "Coding", "Presentation"];
 const OVERLAY_COLORS: [u32; 4] = [0x1d4ed8, 0x0f766e, 0x7c3aed, 0xb45309];
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const AUDIO_METER_POLL_INTERVAL: Duration = Duration::from_millis(33);
+const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 
 enum TransformOp {
     Move(f32, f32),
@@ -42,11 +45,15 @@ enum TransformOp {
 pub(crate) struct StudioView {
     state: AppState,
     capture_backend: XcapCaptureBackend,
+    audio_engine: CpalAudioEngine,
     displays: Vec<DisplayInfo>,
     windows: Vec<WindowInfo>,
+    audio_devices: Vec<AudioDeviceInfo>,
+    selected_mic_idx: usize,
     selected_target: Option<CaptureTarget>,
     preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
+    audio_polling: bool,
     selected_source_id: Option<SourceId>,
     scene_counter: u32,
     source_counter: u32,
@@ -59,8 +66,10 @@ impl StudioView {
     #[must_use]
     pub(crate) fn new(state: AppState) -> Self {
         let capture_backend = XcapCaptureBackend::new();
+        let audio_engine = CpalAudioEngine::new();
         let displays = capture_backend.list_displays().unwrap_or_default();
         let windows = capture_backend.list_windows().unwrap_or_default();
+        let audio_devices = audio_engine.list_input_devices().unwrap_or_default();
         let selected_target = displays
             .iter()
             .find(|d| d.is_primary)
@@ -70,11 +79,15 @@ impl StudioView {
         Self {
             state,
             capture_backend,
+            audio_engine,
             displays,
             windows,
+            audio_devices,
+            selected_mic_idx: 0,
             selected_target,
             preview_image: None,
             preview_polling: false,
+            audio_polling: false,
             selected_source_id: None,
             scene_counter: 2,
             source_counter: 1,
@@ -101,6 +114,17 @@ impl StudioView {
                 tracing::warn!(error = %err, "failed to enumerate windows");
             }
         }
+        match self.audio_engine.list_input_devices() {
+            Ok(devices) => {
+                self.audio_devices = devices;
+                if self.selected_mic_idx >= self.audio_devices.len() {
+                    self.selected_mic_idx = 0;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to enumerate audio devices");
+            }
+        }
 
         if self.selected_target.is_none()
             && let Some(d) = self.displays.first()
@@ -108,11 +132,134 @@ impl StudioView {
             self.selected_target = Some(CaptureTarget::Display { display_id: d.id });
         }
         self.status_message = format!(
-            "Found {} display(s), {} window(s)",
+            "Found {} display(s), {} window(s), {} audio input(s)",
             self.displays.len(),
-            self.windows.len()
+            self.windows.len(),
+            self.audio_devices.len()
         );
         cx.notify();
+    }
+
+    fn toggle_mic_capture(&mut self, cx: &mut Context<Self>) {
+        if self.audio_engine.is_mic_active() {
+            self.audio_engine.stop_mic();
+            self.status_message = "Microphone stopped".to_owned();
+            cx.notify();
+            return;
+        }
+        let dev_id = self
+            .audio_devices
+            .get(self.selected_mic_idx)
+            .map(|d| d.id.as_str());
+        match self
+            .audio_engine
+            .start_mic(dev_id, TARGET_AUDIO_SAMPLE_RATE)
+        {
+            Ok(()) => {
+                self.status_message = "Microphone capture active".to_owned();
+                self.spawn_audio_meter_loop(cx);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start microphone capture");
+                self.status_message = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_system_audio(&mut self, cx: &mut Context<Self>) {
+        if self.audio_engine.is_system_active() {
+            self.audio_engine.stop_system_audio();
+            self.status_message = "System audio stopped".to_owned();
+            cx.notify();
+            return;
+        }
+        match self
+            .audio_engine
+            .start_system_audio(None, TARGET_AUDIO_SAMPLE_RATE)
+        {
+            Ok(()) => {
+                self.status_message = "System audio capture active".to_owned();
+                self.spawn_audio_meter_loop(cx);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to start system audio capture");
+                self.status_message = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    fn cycle_mic_device(&mut self, cx: &mut Context<Self>) {
+        if self.audio_devices.is_empty() {
+            self.status_message = "No audio input devices found".to_owned();
+            cx.notify();
+            return;
+        }
+        self.selected_mic_idx = (self.selected_mic_idx + 1) % self.audio_devices.len();
+        let name = self.audio_devices[self.selected_mic_idx].name.clone();
+        self.status_message = format!("Selected mic: {name}");
+        if self.audio_engine.is_mic_active() {
+            let dev_id = self.audio_devices[self.selected_mic_idx].id.clone();
+            if let Err(err) = self
+                .audio_engine
+                .start_mic(Some(&dev_id), TARGET_AUDIO_SAMPLE_RATE)
+            {
+                self.status_message = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    fn spawn_audio_meter_loop(&mut self, cx: &mut Context<Self>) {
+        if self.audio_polling {
+            return;
+        }
+        self.audio_polling = true;
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(AUDIO_METER_POLL_INTERVAL)
+                    .await;
+
+                let keep_running = this.update(cx, |view, cx| {
+                    while view.audio_engine.try_recv_mic_buffer().is_some() {}
+                    while view.audio_engine.try_recv_system_buffer().is_some() {}
+
+                    while let Some(event) = view.audio_engine.try_recv_event() {
+                        match event {
+                            AudioCaptureEvent::Disconnected { bus, reason }
+                            | AudioCaptureEvent::Error { bus, reason } => {
+                                if bus == "mic" {
+                                    view.audio_engine.stop_mic();
+                                } else {
+                                    view.audio_engine.stop_system_audio();
+                                }
+                                view.status_message = format!("Audio {bus} disconnected: {reason}");
+                            }
+                            AudioCaptureEvent::Stopped { .. } => {}
+                        }
+                    }
+
+                    let active =
+                        view.audio_engine.is_mic_active() || view.audio_engine.is_system_active();
+                    if !active {
+                        view.audio_polling = false;
+                        cx.notify();
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+
+                match keep_running {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
     }
 
     fn toggle_capture(&mut self, cx: &mut Context<Self>) {
@@ -1089,6 +1236,53 @@ impl StudioView {
     }
 
     fn render_audio_mixer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mic_active = self.audio_engine.is_mic_active();
+        let sys_active = self.audio_engine.is_system_active();
+        let mic_label = self
+            .audio_devices
+            .get(self.selected_mic_idx)
+            .map_or("No Mic", |d| d.name.as_str())
+            .chars()
+            .take(12)
+            .collect::<String>();
+
+        let header_actions = div()
+            .flex()
+            .gap(px(4.0))
+            .child(action_button(
+                "audio-dev-cycle",
+                &mic_label,
+                theme::BG_PANEL,
+                |this, cx| this.cycle_mic_device(cx),
+                cx,
+            ))
+            .child(action_button(
+                "audio-mic-toggle",
+                if mic_active { "Mic: ON" } else { "Mic: OFF" },
+                if mic_active {
+                    theme::STATUS_LIVE
+                } else {
+                    theme::BG_PANEL
+                },
+                |this, cx| this.toggle_mic_capture(cx),
+                cx,
+            ))
+            .child(action_button(
+                "audio-sys-toggle",
+                if sys_active { "Sys: ON" } else { "Sys: OFF" },
+                if sys_active {
+                    theme::STATUS_LIVE
+                } else {
+                    theme::BG_PANEL
+                },
+                |this, cx| this.toggle_system_audio(cx),
+                cx,
+            ))
+            .into_any_element();
+
+        let mic_raw = self.audio_engine.mic_peak_raw();
+        let sys_raw = self.audio_engine.system_peak_raw();
+
         let channels = self
             .state
             .audio_mixer
@@ -1102,11 +1296,29 @@ impl StudioView {
                 let current_vol = ch.volume_percent;
                 let next_muted = !ch.muted;
 
+                let raw_peak = if ch.id.as_str() == "audio-mic" {
+                    mic_raw
+                } else {
+                    sys_raw
+                };
+                let meter_percent = if ch.muted {
+                    0
+                } else {
+                    ((u16::from(raw_peak) * u16::from(ch.volume_percent)) / 100) as u8
+                };
+                let meter_color = if meter_percent > 85 {
+                    theme::STATUS_RECORDING
+                } else if meter_percent > 65 {
+                    theme::STATUS_WARNING
+                } else {
+                    theme::STATUS_LIVE
+                };
+
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .p(px(8.0))
+                    .gap(px(4.0))
+                    .p(px(7.0))
                     .rounded(px(4.0))
                     .bg(rgb(theme::BG_ELEVATED))
                     .child(
@@ -1127,22 +1339,36 @@ impl StudioView {
                                     .child(if ch.muted {
                                         "MUTED".to_owned()
                                     } else {
-                                        format!("{}%", ch.volume_percent)
+                                        format!("{}% · {}dB", ch.volume_percent, meter_percent)
                                     }),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
-                            .h(px(6.0))
+                            .h(px(5.0))
                             .rounded(px(3.0))
                             .bg(rgb(theme::BG_PREVIEW_STAGE))
                             .overflow_hidden()
-                            .child(div().h_full().w(px(f32::from(ch.volume_percent) * 1.5)).bg(
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(f32::from(meter_percent) * 2.0))
+                                    .bg(rgb(meter_color)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(rgb(theme::BG_PREVIEW_STAGE))
+                            .overflow_hidden()
+                            .child(div().h_full().w(px(f32::from(ch.volume_percent) * 2.0)).bg(
                                 rgb(if ch.muted {
                                     theme::TEXT_MUTED
                                 } else {
-                                    theme::STATUS_LIVE
+                                    theme::ACCENT_BLUE
                                 }),
                             )),
                     )
@@ -1206,13 +1432,13 @@ impl StudioView {
                     )
             });
 
-        panel_shell("Audio Mixer", None).child(
+        panel_shell("Audio Mixer", Some(header_actions)).child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .p(px(8.0))
-                .gap(px(8.0))
+                .p(px(6.0))
+                .gap(px(6.0))
                 .children(channels),
         )
     }

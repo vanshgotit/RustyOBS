@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use rustyobs_core::audio::{
+    AudioBuffer, AudioRingBuffer, CpalAudioEngine, compute_peak_percent, resample_linear,
+};
 use rustyobs_core::capture::{CaptureConfig, CaptureManager, CaptureTarget, XcapCaptureBackend};
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFrame};
@@ -430,4 +433,40 @@ fn preview_renderer_aspect_fit_and_multi_source_compositing() {
     assert_eq!(layers[1].z_index, 1);
     // x clamped to 1.0 - 0.4 = 0.6 -> 0.6 * 640 = 384
     assert!((layers[1].bounds.x - 384.0).abs() < 0.01);
+}
+
+#[test]
+fn audio_ring_buffer_resampling_and_metering() {
+    let mut ring = AudioRingBuffer::new(4);
+    ring.push_samples(&[0.1, 0.2, 0.3, 0.4, 0.5]);
+    assert_eq!(ring.overruns, 1);
+    assert_eq!(ring.len(), 4);
+
+    let mut out = [0.0_f32; 6];
+    let read = ring.pop_samples(&mut out);
+    assert_eq!(read, 4);
+    assert_eq!(ring.underruns, 1);
+    assert!((out[0] - 0.2).abs() < 1e-6);
+    assert!((out[3] - 0.5).abs() < 1e-6);
+    assert!((out[4] - 0.0).abs() < 1e-6);
+
+    let buf = AudioBuffer {
+        samples: vec![0.25, -0.5, 0.1, -0.2],
+        sample_rate_hz: 48_000,
+        channels: 2,
+        timestamp_ns: 0,
+    };
+    assert!(buf.validate().is_ok());
+
+    let resampled = resample_linear(&[0.0, 0.0, 1.0, 1.0], 2, 24_000, 48_000);
+    assert_eq!(resampled.len(), 8);
+
+    assert_eq!(compute_peak_percent(&[0.5, -0.8], 50, false), 40);
+    assert_eq!(compute_peak_percent(&[0.5, -0.8], 100, true), 0);
+
+    let mut engine = CpalAudioEngine::new();
+    engine.stop_all();
+    assert!(!engine.is_mic_active());
+    assert!(!engine.is_system_active());
+    assert_eq!(engine.mic_peak_raw(), 0);
 }

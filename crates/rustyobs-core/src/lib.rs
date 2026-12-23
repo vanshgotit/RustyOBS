@@ -18,7 +18,10 @@ pub mod streaming;
 pub mod video;
 
 pub use crate::app::AppState;
-pub use crate::audio::{AudioChannel, AudioDeviceInfo, AudioMixer};
+pub use crate::audio::{
+    AudioBuffer, AudioCaptureEvent, AudioChannel, AudioDeviceInfo, AudioMixer, AudioRingBuffer,
+    AudioSampleFormat, CpalAudioEngine, compute_peak_percent, resample_linear,
+};
 pub use crate::config::AppConfig;
 pub use crate::core::{
     AppCommand, AppEvent, AudioChannelId, CaptureState, RecordingState, SceneId, SourceId,

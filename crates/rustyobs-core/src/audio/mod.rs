@@ -1,9 +1,18 @@
-//! Audio capture and processing subsystem boundary.
+//! Audio capture, buffering, metering, and mixer subsystem.
+
+pub mod engine;
+pub mod pipeline;
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::AudioChannelId;
 use crate::error::{Result, RustyObsError};
+
+pub use self::engine::CpalAudioEngine;
+pub use self::pipeline::{
+    AudioBuffer, AudioCaptureEvent, AudioRingBuffer, AudioSampleFormat, compute_peak_percent,
+    resample_linear,
+};
 
 /// Metadata describing an audio input device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
