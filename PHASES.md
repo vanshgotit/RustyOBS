@@ -1,0 +1,301 @@
+
+# rustyOBS — Development Phases
+
+This document defines the development roadmap for rustyOBS.
+
+The project will be developed incrementally. Each phase must produce a working, testable application before moving to the next phase.
+
+---
+
+# Phase 0 — Project Foundation
+
+**Goal:** Establish the application and development infrastructure.
+
+### Tasks
+- [ ] Initialize Rust workspace.
+- [ ] Configure Cargo dependencies.
+- [ ] Integrate GPUI.
+- [ ] Create application entry point.
+- [ ] Establish module structure.
+- [ ] Implement centralized application state.
+- [ ] Create logging infrastructure.
+- [ ] Add error handling conventions.
+- [ ] Add CI build and test workflow.
+- [ ] Create initial application window.
+
+### Completion Criteria
+- Application compiles on macOS.
+- Application opens a native desktop window.
+- Project structure is established.
+- Basic tests pass.
+
+---
+
+# Phase 1 — Studio UI
+
+**Goal:** Build the initial OBS-like interface.
+
+### Tasks
+
+#### Main Window
+- [ ] Dark theme.
+- [ ] Application toolbar.
+- [ ] Preview canvas.
+- [ ] Scenes panel.
+- [ ] Sources panel.
+- [ ] Audio mixer.
+- [ ] Recording controls.
+- [ ] Status bar.
+
+#### Scene Management
+- [ ] Create scene.
+- [ ] Delete scene.
+- [ ] Rename scene.
+- [ ] Switch active scene.
+- [ ] Reorder scenes.
+
+#### Source Management
+- [ ] Add source.
+- [ ] Remove source.
+- [ ] Enable/disable source.
+- [ ] Reorder sources.
+
+### Completion Criteria
+- All primary panels are functional.
+- Scene switching works.
+- Source lists update correctly.
+- UI state is not lost during normal interaction.
+
+---
+
+# Phase 2 — Screen Capture
+
+**Goal:** Capture actual screen content.
+
+### Tasks
+- [ ] Integrate macOS ScreenCaptureKit.
+- [ ] Enumerate available displays.
+- [ ] Enumerate application windows.
+- [ ] Request screen recording permission.
+- [ ] Start display capture.
+- [ ] Start window capture.
+- [ ] Receive video frames.
+- [ ] Handle resolution changes.
+- [ ] Handle display changes.
+- [ ] Handle permission denial.
+- [ ] Stop capture cleanly.
+
+### Completion Criteria
+- User can select a display.
+- User can select an application window.
+- Captured frames are delivered to the media pipeline.
+- Preview updates continuously.
+- Capture can start and stop without crashing.
+
+---
+
+# Phase 3 — Live Preview and Rendering
+
+**Goal:** Display captured content in the studio preview.
+
+### Tasks
+- [ ] Build preview renderer.
+- [ ] Display captured frames.
+- [ ] Handle aspect ratios.
+- [ ] Handle frame scaling.
+- [ ] Support source positioning.
+- [ ] Support source resizing.
+- [ ] Support multiple visual sources.
+- [ ] Implement basic compositing.
+- [ ] Integrate Metal rendering where appropriate.
+
+### Completion Criteria
+- Live capture appears in preview.
+- Multiple sources can be composited.
+- Preview remains responsive during capture.
+
+---
+
+# Phase 4 — Audio Capture
+
+**Goal:** Capture microphone and system audio.
+
+### Tasks
+- [ ] Enumerate microphone devices.
+- [ ] Select audio input device.
+- [ ] Capture microphone audio.
+- [ ] Capture system audio on macOS.
+- [ ] Implement audio buffering.
+- [ ] Implement audio metering.
+- [ ] Implement volume controls.
+- [ ] Implement mute controls.
+- [ ] Handle device disconnection.
+- [ ] Handle sample-rate differences.
+
+### Completion Criteria
+- Microphone audio is captured.
+- Audio levels update in the mixer.
+- Device changes are handled safely.
+- Audio processing does not block the UI.
+
+---
+
+# Phase 5 — Recording Engine
+
+**Goal:** Produce playable video recordings.
+
+### Tasks
+- [ ] Implement media pipeline.
+- [ ] Synchronize audio and video.
+- [ ] Implement timestamp management.
+- [ ] Integrate FFmpeg encoding/muxing.
+- [ ] Support H.264 encoding.
+- [ ] Support AAC audio.
+- [ ] Support MP4 output.
+- [ ] Support MKV output.
+- [ ] Implement recording configuration.
+- [ ] Implement recording file management.
+- [ ] Implement recording recovery strategy.
+
+### Completion Criteria
+- User can start recording.
+- User can stop recording.
+- Output file plays correctly.
+- Audio and video remain synchronized.
+- Failed recordings report useful errors.
+
+---
+
+# Phase 6 — Scene Composition
+
+**Goal:** Build a flexible multi-source studio.
+
+### Tasks
+- [ ] Multiple visual sources.
+- [ ] Source transformation.
+- [ ] Source cropping.
+- [ ] Layer ordering.
+- [ ] Source visibility.
+- [ ] Scene transitions.
+- [ ] Scene duplication.
+- [ ] Scene persistence.
+- [ ] Import/export scene configurations.
+
+### Completion Criteria
+- Users can create complex scenes.
+- Scene configurations persist between launches.
+- Sources render in the expected order.
+
+---
+
+# Phase 7 — Streaming
+
+**Goal:** Enable live streaming.
+
+### Tasks
+- [ ] Implement RTMP output.
+- [ ] Configure streaming URL.
+- [ ] Configure stream key securely.
+- [ ] Implement bitrate controls.
+- [ ] Implement encoder selection.
+- [ ] Implement reconnect logic.
+- [ ] Display streaming statistics.
+- [ ] Display dropped frames.
+- [ ] Implement graceful stream shutdown.
+
+### Completion Criteria
+- User can stream to a compatible RTMP server.
+- Stream remains stable under normal network conditions.
+- Connection failures are handled gracefully.
+
+---
+
+# Phase 8 — Hardware Acceleration
+
+**Goal:** Optimize media processing.
+
+### Tasks
+- [ ] Investigate VideoToolbox integration.
+- [ ] Support hardware H.264 encoding.
+- [ ] Support hardware HEVC encoding where appropriate.
+- [ ] Reduce unnecessary frame copies.
+- [ ] Optimize Metal texture transfers.
+- [ ] Profile CPU and GPU usage.
+- [ ] Benchmark software vs hardware encoding.
+
+### Completion Criteria
+- Hardware encoding works on supported hardware.
+- Software fallback works.
+- Performance improvements are measured.
+
+---
+
+# Phase 9 — Advanced Features
+
+**Goal:** Approach professional OBS-like functionality.
+
+### Tasks
+- [ ] Webcam capture.
+- [ ] Audio filters.
+- [ ] Video filters.
+- [ ] Custom transitions.
+- [ ] Hotkeys.
+- [ ] Virtual camera.
+- [ ] Multi-track audio.
+- [ ] Replay buffer.
+- [ ] Plugin architecture.
+- [ ] Profiles and collections.
+
+### Completion Criteria
+- Advanced features are independently testable.
+- Plugins cannot destabilize core application state.
+- Configuration remains backward compatible.
+
+---
+
+# Phase 10 — Release and Distribution
+
+**Goal:** Prepare rustyOBS for public use.
+
+### Tasks
+- [ ] Application packaging.
+- [ ] macOS application bundle.
+- [ ] Code signing.
+- [ ] Notarization.
+- [ ] Crash reporting strategy.
+- [ ] Performance testing.
+- [ ] Security review.
+- [ ] Documentation.
+- [ ] User onboarding.
+- [ ] Release automation.
+
+### Completion Criteria
+- Application installs cleanly.
+- Permissions are explained.
+- No critical crashes in release testing.
+- Release documentation is available.
+
+---
+
+# Development Rules
+
+1. Every phase must compile.
+2. Every major subsystem must have tests.
+3. Do not implement future-phase functionality prematurely.
+4. Avoid coupling UI components to capture internals.
+5. Do not perform blocking media work on the UI thread.
+6. Prefer bounded queues for real-time media data.
+7. Document platform-specific limitations.
+8. Measure performance rather than assuming improvements.
+
+---
+
+# Initial Target
+
+The immediate objective is to complete:
+
+**Phase 0 → Phase 1 → Phase 2**
+
+A functional native studio with a real screen capture preview.
+
+Recording and streaming come after the capture pipeline is stable.
