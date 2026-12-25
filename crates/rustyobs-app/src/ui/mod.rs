@@ -1,9 +1,10 @@
-//! Studio UI for rustyOBS (Phases 1–10).
+//! OBS Studio-faithful GPUI interface for rustyOBS (Phases 1–10).
 //!
-//! Provides the dark-themed OBS-like studio layout, live multi-source preview
-//! compositing, scene transitions/persistence, CPAL audio mixer + DSP filters,
-//! FFmpeg hardware-accelerated recording, RTMP streaming, replay buffer,
-//! virtual camera sink, keyboard hotkeys, and onboarding/permission guidance.
+//! Layout matches OBS Studio's Yami dark theme:
+//! - Left sidebar: Scenes dock (top) + Sources dock (bottom) with bottom toolbars
+//! - Main right area: Preview Canvas + Source Context Bar + 3-dock bottom row
+//!   (Audio Mixer, Scene Transitions, Controls)
+//! - Bottom status bar: Recording/Streaming timers, encoder, and FPS
 
 mod panels;
 mod theme;
@@ -40,7 +41,7 @@ use rustyobs_core::{
 };
 use smallvec::smallvec;
 
-use self::panels::{action_button, control_button, panel_shell};
+use self::panels::{action_button, control_button, dock_shell};
 
 const RENAME_PRESETS: [&str; 4] = ["Main Scene", "Screen Share", "Coding", "Presentation"];
 const OVERLAY_COLORS: [u32; 4] = [0x1d4ed8, 0x0f766e, 0x7c3aed, 0xb45309];
@@ -57,7 +58,7 @@ enum TransformOp {
     Reset,
 }
 
-/// Root GPUI view for the Studio interface.
+/// Root GPUI view styled after OBS Studio.
 pub(crate) struct StudioView {
     state: AppState,
     profiles: ProfileManager,
@@ -66,6 +67,7 @@ pub(crate) struct StudioView {
     capture_backend: XcapCaptureBackend,
     audio_engine: CpalAudioEngine,
     recorder: Option<FfmpegRecorder>,
+    recording_started_at: Option<Instant>,
     streamer: Option<FfmpegStreamer>,
     stream_config: StreamConfig,
     replay_buffer: ReplayBuffer,
@@ -87,7 +89,8 @@ pub(crate) struct StudioView {
     scene_counter: u32,
     source_counter: u32,
     rename_cursor: usize,
-    show_onboarding: bool,
+    show_properties: bool,
+    show_settings: bool,
     status_message: String,
 }
 
@@ -135,6 +138,7 @@ impl StudioView {
             capture_backend,
             audio_engine,
             recorder: None,
+            recording_started_at: None,
             streamer: None,
             stream_config,
             replay_buffer: ReplayBuffer::new(replay_seconds),
@@ -156,7 +160,8 @@ impl StudioView {
             scene_counter: 2,
             source_counter: 1,
             rename_cursor: 0,
-            show_onboarding: false,
+            show_properties: false,
+            show_settings: false,
             status_message,
         }
     }
@@ -186,7 +191,7 @@ impl StudioView {
             self.selected_target = Some(CaptureTarget::Display { display_id: d.id });
         }
         self.status_message = format!(
-            "Found {} display(s), {} window(s), {} cam(s), {} audio input(s)",
+            "{} display(s) · {} window(s) · {} cam(s) · {} audio input(s)",
             self.displays.len(),
             self.windows.len(),
             self.webcams.len(),
@@ -444,7 +449,6 @@ impl StudioView {
                     if let Some(raw_frame) = view.capture_backend.try_recv_frame() {
                         let width = raw_frame.width;
                         let height = raw_frame.height;
-                        // Single Arc share across recorder, streamer, replay buffer, and virtual camera.
                         let shared = raw_frame.into_shared();
                         if let Some(ref mut recorder) = view.recorder {
                             recorder.push_shared_video_frame(Arc::clone(&shared));
@@ -488,17 +492,13 @@ impl StudioView {
     fn dispatch(&mut self, command: AppCommand, label: &str, cx: &mut Context<Self>) {
         let is_scene_switch = matches!(command, AppCommand::SelectScene { .. });
         match self.state.apply_with_plugins(command, &mut self.plugins) {
-            Ok(events) => {
+            Ok(_) => {
                 self.sync_selected_source();
                 if is_scene_switch {
                     self.transition_started_at = Some(Instant::now());
                 }
                 self.persist_workspace();
-                self.status_message = if events.is_empty() {
-                    label.to_owned()
-                } else {
-                    format!("{label} ({} event)", events.len())
-                };
+                self.status_message = label.to_owned();
             }
             Err(err) => {
                 tracing::warn!(error = %err, "command rejected");
@@ -614,7 +614,7 @@ impl StudioView {
                             channel_id: id,
                             muted: next,
                         },
-                        "Toggled mic mute (hotkey)",
+                        "Toggled mic mute",
                         cx,
                     );
                 }
@@ -626,7 +626,7 @@ impl StudioView {
                     let next_id = self.state.scenes.scenes()[(idx + 1) % len].id.clone();
                     self.dispatch(
                         AppCommand::SelectScene { scene_id: next_id },
-                        "Switched scene (hotkey)",
+                        "Switched scene",
                         cx,
                     );
                 }
@@ -640,7 +640,7 @@ impl StudioView {
         self.stream_config.encoder_profile = next;
         let (codec, hw) = self.available_encoders.resolve_codec(next, false);
         self.persist_workspace();
-        self.status_message = format!("Encoder: {} -> {codec} (hw={hw})", next.label());
+        self.status_message = format!("Encoder: {} ({codec}, hw={hw})", next.label());
         cx.notify();
     }
 
@@ -666,7 +666,7 @@ impl StudioView {
         }
         self.status_message = if self.replay_active {
             format!(
-                "Replay Buffer armed ({}s window)",
+                "Replay Buffer armed ({}s)",
                 self.state.config.replay_buffer_seconds
             )
         } else {
@@ -758,6 +758,7 @@ impl StudioView {
 
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if self.state.recording_state == RecordingState::Recording {
+            self.recording_started_at = None;
             if let Some(recorder) = self.recorder.take() {
                 match recorder.stop() {
                     Ok(summary) => {
@@ -814,6 +815,7 @@ impl StudioView {
                 let codec = recorder.codec_used();
                 let hw = recorder.is_hardware_accelerated();
                 self.recorder = Some(recorder);
+                self.recording_started_at = Some(Instant::now());
                 self.dispatch(
                     AppCommand::StartRecording,
                     &format!("Recording ({codec}, hw={hw})"),
@@ -841,423 +843,71 @@ impl StudioView {
         self.state.config.container = self.recording_container;
         self.persist_workspace();
         self.status_message = format!(
-            "Recording container set to {}",
+            "Recording format: {}",
             self.recording_container.extension().to_uppercase()
         );
         cx.notify();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_scene_name = self
+    /// Left sidebar top dock: Scenes (OBS style)
+    fn render_scenes_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_id = self.state.scenes.active_scene_id().cloned();
+
+        let rows: Vec<_> = self
             .state
             .scenes
-            .active_scene()
-            .map_or("None", |s| s.name.as_str())
-            .to_owned();
-        let capture_active = self.state.capture_state == CaptureState::Active;
-        let (codec_name, hw) = self
-            .available_encoders
-            .resolve_codec(self.state.config.encoder, false);
+            .scenes()
+            .iter()
+            .enumerate()
+            .map(|(idx, scene)| {
+                let is_active = active_id.as_ref() == Some(&scene.id);
+                let scene_id = scene.id.clone();
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .px(px(14.0))
-            .py(px(7.0))
-            .bg(rgb(theme::BG_PANEL))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(
                 div()
+                    .id(("scene-row", idx))
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child("rustyOBS"),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(theme::BG_ELEVATED))
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(platform::active_platform_name()),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(theme::ACCENT_BLUE_SOFT))
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Scene: {active_scene_name}")),
-                    )
-                    .child(action_button(
-                        "toolbar-profile",
-                        &format!("Profile: {}", self.profiles.active_name()),
-                        theme::BG_ELEVATED,
-                        |this, cx| this.cycle_profile(cx),
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(action_button(
-                        "toolbar-encoder",
-                        &format!("Enc: {codec_name} (hw={hw})"),
-                        theme::BG_ELEVATED,
-                        |this, cx| this.cycle_encoder_profile(cx),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "toolbar-refresh",
-                        "Refresh",
-                        theme::BG_ELEVATED,
-                        |this, cx| this.refresh_targets(cx),
-                        cx,
-                    ))
-                    .child(action_button(
-                        "toolbar-help",
-                        if self.show_onboarding {
-                            "Close Help"
-                        } else {
-                            "Help"
-                        },
-                        theme::BG_ELEVATED,
-                        |this, cx| {
-                            this.show_onboarding = !this.show_onboarding;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(action_button(
-                        "toolbar-capture",
-                        if capture_active {
-                            "Stop Capture"
-                        } else {
-                            "Start Capture"
-                        },
-                        if capture_active {
-                            theme::STATUS_WARNING
-                        } else {
-                            theme::ACCENT_BLUE
-                        },
-                        |this, cx| this.toggle_capture(cx),
-                        cx,
-                    )),
-            )
-    }
-
-    fn render_target_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut chips: Vec<AnyElement> = Vec::with_capacity(self.displays.len() + 4);
-
-        for (idx, d) in self.displays.iter().enumerate() {
-            let target = CaptureTarget::Display { display_id: d.id };
-            let is_selected = self.selected_target.as_ref() == Some(&target);
-            let label = format!("Display: {} ({}x{})", d.name, d.width, d.height);
-            chips.push(
-                action_button(
-                    ("target-display", idx),
-                    &label,
-                    if is_selected {
-                        theme::ACCENT_BLUE_SOFT
-                    } else {
-                        theme::BG_ELEVATED
-                    },
-                    move |this, cx| {
-                        this.selected_target = Some(target.clone());
-                        if this.state.capture_state == CaptureState::Active {
-                            this.start_capture_session(cx);
-                        } else {
-                            cx.notify();
-                        }
-                    },
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-
-        for (idx, w) in self.windows.iter().take(4).enumerate() {
-            let target = CaptureTarget::Window { window_id: w.id };
-            let is_selected = self.selected_target.as_ref() == Some(&target);
-            let short_title: String = w.title.chars().take(20).collect();
-            let label = format!("Win: {short_title}");
-            chips.push(
-                action_button(
-                    ("target-window", idx),
-                    &label,
-                    if is_selected {
-                        theme::ACCENT_BLUE_SOFT
-                    } else {
-                        theme::BG_ELEVATED
-                    },
-                    move |this, cx| {
-                        this.selected_target = Some(target.clone());
-                        if this.state.capture_state == CaptureState::Active {
-                            this.start_capture_session(cx);
-                        } else {
-                            cx.notify();
-                        }
-                    },
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-
-        div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .w_full()
-            .px(px(14.0))
-            .py(px(5.0))
-            .gap(px(6.0))
-            .bg(rgb(theme::BG_APP))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Target:"),
-            )
-            .children(chips)
-    }
-
-    fn render_onboarding_banner(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .px(px(14.0))
-            .py(px(8.0))
-            .gap(px(4.0))
-            .bg(rgb(theme::ACCENT_BLUE_SOFT))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_ACTIVE))
-            .text_size(px(11.0))
-            .child(format!("Permissions: {}", platform::screen_permission_guidance()))
-            .child(format!(
-                "Hotkeys: Cmd/Ctrl+R Record · Cmd/Ctrl+Shift+S Stream · Cmd/Ctrl+K Capture · Cmd/Ctrl+B Save Replay · Cmd/Ctrl+M Mute Mic · Webcams detected: {}",
-                self.webcams.len()
-            ))
-    }
-
-    fn render_preview_canvas(&self, window: &Window) -> impl IntoElement {
-        let active_scene = self.state.scenes.active_scene();
-        let scene_name = active_scene
-            .map_or("No Active Scene", |s| s.name.as_str())
-            .to_owned();
-
-        let viewport = window.viewport_size();
-        let avail_w = (f32::from(viewport.width) - 48.0).max(320.0);
-        let avail_h = (f32::from(viewport.height) - 410.0).max(170.0);
-        let stage_rect = fit_aspect_ratio(
-            self.state.config.canvas_width as f32,
-            self.state.config.canvas_height as f32,
-            0.0,
-            0.0,
-            avail_w,
-            avail_h,
-        );
-
-        let transition = self.state.scenes.transition;
-        let progress = match self.transition_started_at {
-            Some(started) if transition.duration_ms > 0 => {
-                (started.elapsed().as_millis() as f32 / transition.duration_ms as f32).min(1.0)
-            }
-            _ => 1.0,
-        };
-
-        let layers = active_scene
-            .map(|scene| {
-                PreviewRenderer::compose_transition(
-                    scene,
-                    stage_rect.width,
-                    stage_rect.height,
-                    transition.kind,
-                    progress,
-                )
-            })
-            .unwrap_or_default();
-
-        let metrics = self.capture_backend.metrics();
-        let capture_badge = match self.state.capture_state {
-            CaptureState::Active => {
-                if metrics.last_width > 0 {
-                    format!(
-                        "LIVE · {}x{} · {} frames ({} dropped) · {} layers",
-                        metrics.last_width,
-                        metrics.last_height,
-                        metrics.frames_received,
-                        metrics.frames_dropped,
-                        layers.len()
-                    )
-                } else {
-                    "CAPTURE ACTIVE · WAITING FOR FIRST FRAME".to_owned()
-                }
-            }
-            CaptureState::Idle => format!(
-                "PREVIEW IDLE · {} layer(s) · {}",
-                layers.len(),
-                transition.kind.label()
-            ),
-            CaptureState::Starting => "STARTING CAPTURE".to_owned(),
-            CaptureState::Stopping => "STOPPING CAPTURE".to_owned(),
-        };
-
-        let compositor_stage = if layers.is_empty() {
-            div()
-                .flex()
-                .w(px(stage_rect.width))
-                .h(px(stage_rect.height))
-                .bg(rgb(theme::BG_PREVIEW_STAGE))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .justify_center()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child("Add a Capture or Overlay source below, or click Start Capture.")
-        } else {
-            let selected_id = self.selected_source_id.as_ref();
-            let mut stage = div()
-                .relative()
-                .w(px(stage_rect.width))
-                .h(px(stage_rect.height))
-                .bg(rgb(theme::BG_PREVIEW_CANVAS))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .overflow_hidden();
-
-            for layer in layers {
-                let is_selected = selected_id == Some(&layer.source_id);
-                let border_color = if is_selected {
-                    theme::BORDER_ACTIVE
-                } else {
-                    theme::BORDER_SUBTLE
-                };
-
-                let mut layer_box = div()
-                    .absolute()
-                    .left(px(layer.bounds.x))
-                    .top(px(layer.bounds.y))
-                    .w(px(layer.bounds.width))
-                    .h(px(layer.bounds.height))
-                    .opacity(layer.opacity)
-                    .border_1()
-                    .border_color(rgb(border_color))
-                    .overflow_hidden();
-
-                match layer.kind {
-                    SourceKind::LiveCapture => {
-                        if let Some(ref preview) = self.preview_image {
-                            let fit = if layer.preserve_aspect {
-                                ObjectFit::Contain
-                            } else {
-                                ObjectFit::Fill
-                            };
-                            layer_box = layer_box
-                                .child(img(Arc::clone(preview)).size_full().object_fit(fit));
-                        } else {
-                            layer_box = layer_box
-                                .flex()
-                                .justify_center()
-                                .items_center()
-                                .bg(rgb(theme::BG_ELEVATED))
-                                .text_size(px(12.0))
-                                .text_color(rgb(theme::TEXT_SECONDARY))
-                                .child(format!("{} (Idle)", layer.name));
-                        }
-                    }
-                    SourceKind::Webcam { device_id } => {
-                        layer_box = layer_box
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .bg(rgb(theme::BG_ELEVATED))
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Webcam: {} ({})", layer.name, device_id));
-                    }
-                    SourceKind::ColorOverlay { color_hex } => {
-                        layer_box = layer_box
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .bg(rgb(color_hex))
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(layer.name);
-                    }
-                }
-
-                stage = stage.child(layer_box);
-            }
-            stage
-        };
-
-        div()
-            .flex()
-            .flex_1()
-            .flex_col()
-            .w_full()
-            .px(px(12.0))
-            .py(px(6.0))
-            .gap(px(5.0))
-            .bg(rgb(theme::BG_PREVIEW_STAGE))
-            .justify_center()
-            .items_center()
-            .child(
-                div()
-                    .flex()
-                    .w(px(stage_rect.width))
                     .items_center()
                     .justify_between()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(if is_active {
+                        theme::OBS_BLUE_SELECTED
+                    } else {
+                        theme::BG_INSET
+                    }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.dispatch(
+                            AppCommand::SelectScene {
+                                scene_id: scene_id.clone(),
+                            },
+                            "Switched scene",
+                            cx,
+                        );
+                    }))
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!("Preview Canvas · {scene_name}")),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(theme::BG_ELEVATED))
-                            .text_size(px(11.0))
                             .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(capture_badge),
-                    ),
-            )
-            .child(compositor_stage)
-    }
+                            .child(scene.name.clone()),
+                    )
+            })
+            .collect();
 
-    fn render_scenes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_id = self.state.scenes.active_scene_id().cloned();
-        let transition_label = self.state.scenes.transition.kind.label();
-
-        let header_actions = div()
+        let footer_toolbar = div()
             .flex()
-            .gap(px(3.0))
+            .items_center()
+            .gap(px(2.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
             .child(action_button(
                 "scene-add",
                 "+",
-                theme::BG_PANEL,
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     let name = format!("Scene {}", this.scene_counter);
                     this.scene_counter += 1;
@@ -1266,24 +916,9 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
-                "scene-dup",
-                "Dup",
-                theme::BG_PANEL,
-                |this, cx| {
-                    if let Some((id, _, _)) = this.active_scene_index() {
-                        this.dispatch(
-                            AppCommand::DuplicateScene { scene_id: id },
-                            "Duplicated scene",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
                 "scene-del",
-                "-",
-                theme::BG_PANEL,
+                "🗑",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((id, _, _)) = this.active_scene_index() {
                         this.dispatch(
@@ -1296,9 +931,24 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
+                "scene-dup",
+                "⧉",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((id, _, _)) = this.active_scene_index() {
+                        this.dispatch(
+                            AppCommand::DuplicateScene { scene_id: id },
+                            "Duplicated scene",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
                 "scene-up",
-                "↑",
-                theme::BG_PANEL,
+                "∧",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((id, idx, _)) = this.active_scene_index()
                         && idx > 0
@@ -1317,8 +967,8 @@ impl StudioView {
             ))
             .child(action_button(
                 "scene-down",
-                "↓",
-                theme::BG_PANEL,
+                "∨",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((id, idx, len)) = this.active_scene_index()
                         && idx + 1 < len
@@ -1337,8 +987,8 @@ impl StudioView {
             ))
             .child(action_button(
                 "scene-rename",
-                "Ren",
-                theme::BG_PANEL,
+                "✎",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((id, _, _)) = this.active_scene_index() {
                         let preset = RENAME_PRESETS[this.rename_cursor % RENAME_PRESETS.len()];
@@ -1354,99 +1004,141 @@ impl StudioView {
                     }
                 },
                 cx,
-            ))
-            .child(action_button(
-                "scene-transition",
-                transition_label,
-                theme::BG_PANEL,
-                |this, cx| {
-                    let next = SceneTransition {
-                        kind: this.state.scenes.transition.kind.next(),
-                        duration_ms: 250,
-                    };
-                    this.dispatch(
-                        AppCommand::SetTransition { transition: next },
-                        "Updated transition",
-                        cx,
-                    );
-                },
-                cx,
-            ))
-            .into_any_element();
+            ));
 
-        let items = self
-            .state
-            .scenes
-            .scenes()
-            .iter()
-            .enumerate()
-            .map(|(idx, scene)| {
-                let is_active = active_id.as_ref() == Some(&scene.id);
-                let scene_id = scene.id.clone();
-                let count = scene.sources.len();
-
+        dock_shell("Scenes", None)
+            .flex_1()
+            .child(
                 div()
-                    .id(("scene-row", idx))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(if is_active {
-                        theme::ACCENT_BLUE_SOFT
-                    } else {
-                        theme::BG_PANEL
-                    }))
-                    .border_1()
-                    .border_color(rgb(if is_active {
-                        theme::BORDER_ACTIVE
-                    } else {
-                        theme::BG_PANEL
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.dispatch(
-                            AppCommand::SelectScene {
-                                scene_id: scene_id.clone(),
-                            },
-                            "Switched scene",
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(scene.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("{count}")),
-                    )
-            });
-
-        panel_shell("Scenes", Some(header_actions)).child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .p(px(6.0))
-                .gap(px(4.0))
-                .children(items),
-        )
+                    .flex_col()
+                    .flex_1()
+                    .m(px(4.0))
+                    .p(px(4.0))
+                    .gap(px(2.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(theme::BG_INSET))
+                    .children(rows),
+            )
+            .child(footer_toolbar)
     }
 
-    fn render_sources_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let header_actions = div()
+    /// Left sidebar bottom dock: Sources (OBS style with eye icon)
+    fn render_sources_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if let Some(scene) = self.state.scenes.active_scene() {
+            if scene.sources.is_empty() {
+                div()
+                    .flex()
+                    .flex_1()
+                    .justify_center()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Click + to add a source")
+            } else {
+                let scene_id = scene.id.clone();
+                let selected_id = self.selected_source_id.clone();
+                div().flex().flex_col().flex_1().gap(px(2.0)).children(
+                    scene.sources.iter().enumerate().map(|(idx, source)| {
+                        let is_selected = selected_id.as_ref() == Some(&source.id);
+                        let select_id = source.id.clone();
+                        let toggle_scene_id = scene_id.clone();
+                        let toggle_source_id = source.id.clone();
+                        let next_enabled = !source.enabled;
+                        let icon = match source.kind {
+                            SourceKind::LiveCapture => "🖥",
+                            SourceKind::Webcam { .. } => "📷",
+                            SourceKind::ColorOverlay { .. } => "▣",
+                        };
+
+                        div()
+                            .id(("source-row", idx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(if is_selected {
+                                theme::OBS_BLUE_SELECTED
+                            } else {
+                                theme::BG_INSET
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.selected_source_id = Some(select_id.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child(icon),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(if source.enabled {
+                                                theme::TEXT_PRIMARY
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            }))
+                                            .child(source.name.clone()),
+                                    ),
+                            )
+                            .child(action_button(
+                                ("source-toggle", idx),
+                                if source.enabled { "👁" } else { "⊘" },
+                                if is_selected {
+                                    theme::OBS_BLUE_SELECTED
+                                } else {
+                                    theme::BG_INSET
+                                },
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetSourceEnabled {
+                                            scene_id: toggle_scene_id.clone(),
+                                            source_id: toggle_source_id.clone(),
+                                            enabled: next_enabled,
+                                        },
+                                        "Toggled source visibility",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                    }),
+                )
+            }
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .justify_center()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("No active scene")
+        };
+
+        let footer_toolbar = div()
             .flex()
-            .gap(px(3.0))
+            .items_center()
+            .gap(px(2.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
             .child(action_button(
                 "source-add",
-                "+Cap",
-                theme::BG_PANEL,
+                "+",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
                         let name = format!("Display Capture {}", this.source_counter);
@@ -1461,40 +1153,9 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
-                "source-add-overlay",
-                "+Layer",
-                theme::BG_PANEL,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let seq = this.source_counter;
-                        this.source_counter += 1;
-                        let color_hex = OVERLAY_COLORS[(seq as usize) % OVERLAY_COLORS.len()];
-                        let offset = 0.05 * ((seq % 5) as f32);
-                        this.dispatch(
-                            AppCommand::AddOverlaySource {
-                                scene_id,
-                                name: format!("Overlay {seq}"),
-                                kind: SourceKind::ColorOverlay { color_hex },
-                                transform: SourceTransform {
-                                    x: 0.60 - offset,
-                                    y: 0.65 - offset,
-                                    width: 0.35,
-                                    height: 0.25,
-                                    preserve_aspect: false,
-                                    crop: SourceCrop::default(),
-                                },
-                            },
-                            "Added overlay layer",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
                 "source-add-cam",
-                "+Cam",
-                theme::BG_PANEL,
+                "📷",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
                         let cam = this.webcams.first();
@@ -1524,9 +1185,40 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
+                "source-add-overlay",
+                "▣",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let seq = this.source_counter;
+                        this.source_counter += 1;
+                        let color_hex = OVERLAY_COLORS[(seq as usize) % OVERLAY_COLORS.len()];
+                        let offset = 0.05 * ((seq % 5) as f32);
+                        this.dispatch(
+                            AppCommand::AddOverlaySource {
+                                scene_id,
+                                name: format!("Overlay {seq}"),
+                                kind: SourceKind::ColorOverlay { color_hex },
+                                transform: SourceTransform {
+                                    x: 0.60 - offset,
+                                    y: 0.65 - offset,
+                                    width: 0.35,
+                                    height: 0.25,
+                                    preserve_aspect: false,
+                                    crop: SourceCrop::default(),
+                                },
+                            },
+                            "Added overlay layer",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
                 "source-del",
-                "-",
-                theme::BG_PANEL,
+                "🗑",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
                         this.dispatch(
@@ -1542,9 +1234,19 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
+                "source-props",
+                "⚙",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    this.show_properties = !this.show_properties;
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(action_button(
                 "source-up",
-                "↑",
-                theme::BG_PANEL,
+                "∧",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((scene_id, source_id, idx, _)) = this.selected_source_index()
                         && idx > 0
@@ -1564,8 +1266,8 @@ impl StudioView {
             ))
             .child(action_button(
                 "source-down",
-                "↓",
-                theme::BG_PANEL,
+                "∨",
+                theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((scene_id, source_id, idx, len)) = this.selected_source_index()
                         && idx + 1 < len
@@ -1582,238 +1284,488 @@ impl StudioView {
                     }
                 },
                 cx,
-            ))
-            .into_any_element();
+            ));
 
-        let body = if let Some(scene) = self.state.scenes.active_scene() {
-            if scene.sources.is_empty() {
-                div()
-                    .flex()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Click +Cap, +Layer, or +Cam")
-            } else {
-                let scene_id = scene.id.clone();
-                let selected_id = self.selected_source_id.clone();
+        dock_shell("Sources", None)
+            .flex_1()
+            .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .p(px(6.0))
-                    .gap(px(4.0))
-                    .children(scene.sources.iter().enumerate().map(|(idx, source)| {
-                        let is_selected = selected_id.as_ref() == Some(&source.id);
-                        let select_id = source.id.clone();
-                        let toggle_scene_id = scene_id.clone();
-                        let toggle_source_id = source.id.clone();
-                        let next_enabled = !source.enabled;
+                    .m(px(4.0))
+                    .p(px(4.0))
+                    .rounded(px(3.0))
+                    .bg(rgb(theme::BG_INSET))
+                    .child(body),
+            )
+            .child(footer_toolbar)
+    }
 
-                        div()
-                            .id(("source-row", idx))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(if is_selected {
-                                theme::ACCENT_BLUE_SOFT
-                            } else {
-                                theme::BG_PANEL
-                            }))
-                            .border_1()
-                            .border_color(rgb(if is_selected {
-                                theme::BORDER_ACTIVE
-                            } else {
-                                theme::BG_PANEL
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.selected_source_id = Some(select_id.clone());
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(if source.enabled {
-                                        theme::TEXT_PRIMARY
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }))
-                                    .child(source.name.clone()),
-                            )
-                            .child(action_button(
-                                ("source-toggle", idx),
-                                if source.enabled { "ON" } else { "OFF" },
-                                if source.enabled {
-                                    theme::STATUS_LIVE
-                                } else {
-                                    theme::BG_ELEVATED
-                                },
-                                move |this, cx| {
-                                    this.dispatch(
-                                        AppCommand::SetSourceEnabled {
-                                            scene_id: toggle_scene_id.clone(),
-                                            source_id: toggle_source_id.clone(),
-                                            enabled: next_enabled,
-                                        },
-                                        "Toggled source visibility",
-                                        cx,
-                                    );
-                                },
-                                cx,
-                            ))
-                    }))
+    /// Center-right main preview canvas + OBS-style zoom/scale bar
+    fn render_preview_stage(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_scene = self.state.scenes.active_scene();
+        let viewport = window.viewport_size();
+        let avail_w = (f32::from(viewport.width) - 310.0).max(320.0);
+        let extra_bars = if self.show_properties { 36.0 } else { 0.0 }
+            + if self.show_settings { 38.0 } else { 0.0 };
+        let avail_h = (f32::from(viewport.height) - 365.0 - extra_bars).max(180.0);
+
+        let stage_rect = fit_aspect_ratio(
+            self.state.config.canvas_width as f32,
+            self.state.config.canvas_height as f32,
+            0.0,
+            0.0,
+            avail_w,
+            avail_h,
+        );
+
+        let transition = self.state.scenes.transition;
+        let progress = match self.transition_started_at {
+            Some(started) if transition.duration_ms > 0 => {
+                (started.elapsed().as_millis() as f32 / transition.duration_ms as f32).min(1.0)
             }
-        } else {
+            _ => 1.0,
+        };
+
+        let layers = active_scene
+            .map(|scene| {
+                PreviewRenderer::compose_transition(
+                    scene,
+                    stage_rect.width,
+                    stage_rect.height,
+                    transition.kind,
+                    progress,
+                )
+            })
+            .unwrap_or_default();
+
+        let compositor_stage = if layers.is_empty() {
             div()
                 .flex()
-                .flex_1()
+                .w(px(stage_rect.width))
+                .h(px(stage_rect.height))
+                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                .border_1()
+                .border_color(rgb(theme::BORDER_ACTIVE))
                 .justify_center()
                 .items_center()
                 .text_size(px(12.0))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child("No active scene")
+                .child("Add a source in the Sources dock or click Start Capture below.")
+        } else {
+            let selected_id = self.selected_source_id.as_ref();
+            let mut stage = div()
+                .relative()
+                .w(px(stage_rect.width))
+                .h(px(stage_rect.height))
+                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .overflow_hidden();
+
+            for layer in layers {
+                let is_selected = selected_id == Some(&layer.source_id);
+                let mut layer_box = div()
+                    .absolute()
+                    .left(px(layer.bounds.x))
+                    .top(px(layer.bounds.y))
+                    .w(px(layer.bounds.width))
+                    .h(px(layer.bounds.height))
+                    .opacity(layer.opacity)
+                    .border_1()
+                    .border_color(rgb(if is_selected {
+                        theme::BORDER_ACTIVE
+                    } else {
+                        theme::BORDER_SUBTLE
+                    }))
+                    .overflow_hidden();
+
+                match layer.kind {
+                    SourceKind::LiveCapture => {
+                        if let Some(ref preview) = self.preview_image {
+                            let fit = if layer.preserve_aspect {
+                                ObjectFit::Contain
+                            } else {
+                                ObjectFit::Fill
+                            };
+                            layer_box = layer_box
+                                .child(img(Arc::clone(preview)).size_full().object_fit(fit));
+                        } else {
+                            layer_box = layer_box
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(theme::BG_INSET))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(format!("{} (Preview Idle)", layer.name));
+                        }
+                    }
+                    SourceKind::Webcam { device_id } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(format!("Webcam: {} ({})", layer.name, device_id));
+                    }
+                    SourceKind::ColorOverlay { color_hex } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(color_hex))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(layer.name);
+                    }
+                }
+
+                stage = stage.child(layer_box);
+            }
+            stage
         };
 
-        let transform_bar = div()
+        let zoom_pct =
+            ((stage_rect.width / (self.state.config.canvas_width as f32)) * 100.0).round() as u32;
+        let capture_active = self.state.capture_state == CaptureState::Active;
+
+        div()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .w_full()
+            .bg(rgb(theme::BG_PREVIEW_STAGE))
+            .justify_center()
+            .items_center()
+            .gap(px(4.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .child(compositor_stage)
+            .child(
+                div()
+                    .flex()
+                    .w(px(stage_rect.width))
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(format!(
+                        "{zoom_pct}%  ·  Scaled ({}x{})",
+                        self.state.config.canvas_width, self.state.config.canvas_height
+                    ))
+                    .child(action_button(
+                        "preview-cap-toggle",
+                        if capture_active {
+                            "● Capture Live (Click to Stop)"
+                        } else {
+                            "Start Screen Capture"
+                        },
+                        if capture_active {
+                            theme::STATUS_LIVE
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| this.toggle_capture(cx),
+                        cx,
+                    )),
+            )
+    }
+
+    /// OBS-style context bar directly under the preview stage
+    fn render_context_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_label = self
+            .state
+            .scenes
+            .active_scene()
+            .and_then(|scene| {
+                self.selected_source_id
+                    .as_ref()
+                    .and_then(|id| scene.sources.iter().find(|s| &s.id == id))
+            })
+            .map_or("No source selected".to_owned(), |s| s.name.clone());
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(rgb(theme::BG_DOCK))
+            .border_t_1()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(selected_label),
+                    )
+                    .child(action_button(
+                        "ctx-properties",
+                        "⚙ Properties",
+                        if self.show_properties {
+                            theme::OBS_BLUE_SELECTED
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| {
+                            this.show_properties = !this.show_properties;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-filters",
+                        "▤ Capture Targets",
+                        if self.show_settings {
+                            theme::OBS_BLUE_SELECTED
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| {
+                            this.show_settings = !this.show_settings;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(action_button(
+                        "ctx-refresh",
+                        "↻ Refresh",
+                        theme::BG_BUTTON,
+                        |this, cx| this.refresh_targets(cx),
+                        cx,
+                    )),
+            )
+    }
+
+    fn render_properties_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(3.0))
-            .px(px(6.0))
-            .py(px(4.0))
-            .border_t_1()
+            .gap(px(4.0))
+            .w_full()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
-            .bg(rgb(theme::BG_ELEVATED))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Transform:"),
+            )
             .child(action_button(
                 "xf-left",
                 "←",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Move(-0.05, 0.0), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-right",
                 "→",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Move(0.05, 0.0), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-up",
                 "↑",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Move(0.0, -0.05), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-down",
                 "↓",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Move(0.0, 0.05), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-shrink",
-                "-Sz",
-                theme::BG_PANEL,
+                "-Size",
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Resize(-0.1), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-grow",
-                "+Sz",
-                theme::BG_PANEL,
+                "+Size",
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Resize(0.1), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-crop",
                 "Crop+",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::CropStep(0.05), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-uncrop",
                 "Uncrop",
-                theme::BG_PANEL,
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::ResetCrop, cx),
                 cx,
             ))
             .child(action_button(
                 "xf-aspect",
-                "Asp",
-                theme::BG_PANEL,
+                "Aspect",
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::ToggleAspect, cx),
                 cx,
             ))
             .child(action_button(
                 "xf-reset",
-                "Rst",
-                theme::BG_PANEL,
+                "Reset",
+                theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Reset, cx),
                 cx,
-            ));
-
-        panel_shell("Sources", Some(header_actions))
-            .child(body)
-            .child(transform_bar)
+            ))
     }
 
-    fn render_audio_mixer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_targets_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut chips: Vec<AnyElement> = Vec::with_capacity(self.displays.len() + 4);
+
+        for (idx, d) in self.displays.iter().enumerate() {
+            let target = CaptureTarget::Display { display_id: d.id };
+            let is_selected = self.selected_target.as_ref() == Some(&target);
+            let label = format!("Display: {} ({}x{})", d.name, d.width, d.height);
+            chips.push(
+                action_button(
+                    ("target-display", idx),
+                    &label,
+                    if is_selected {
+                        theme::OBS_BLUE_SELECTED
+                    } else {
+                        theme::BG_BUTTON
+                    },
+                    move |this, cx| {
+                        this.selected_target = Some(target.clone());
+                        if this.state.capture_state == CaptureState::Active {
+                            this.start_capture_session(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        for (idx, w) in self.windows.iter().take(4).enumerate() {
+            let target = CaptureTarget::Window { window_id: w.id };
+            let is_selected = self.selected_target.as_ref() == Some(&target);
+            let short_title: String = w.title.chars().take(18).collect();
+            let label = format!("Win: {short_title}");
+            chips.push(
+                action_button(
+                    ("target-window", idx),
+                    &label,
+                    if is_selected {
+                        theme::OBS_BLUE_SELECTED
+                    } else {
+                        theme::BG_BUTTON
+                    },
+                    move |this, cx| {
+                        this.selected_target = Some(target.clone());
+                        if this.state.capture_state == CaptureState::Active {
+                            this.start_capture_session(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let (codec_name, hw) = self
+            .available_encoders
+            .resolve_codec(self.state.config.encoder, false);
+
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(5.0))
+            .w_full()
+            .px(px(10.0))
+            .py(px(5.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .children(chips)
+            .child(action_button(
+                "drawer-profile",
+                &format!("Profile: {}", self.profiles.active_name()),
+                theme::BG_BUTTON,
+                |this, cx| this.cycle_profile(cx),
+                cx,
+            ))
+            .child(action_button(
+                "drawer-encoder",
+                &format!("Encoder: {codec_name} (hw={hw})"),
+                theme::BG_BUTTON,
+                |this, cx| this.cycle_encoder_profile(cx),
+                cx,
+            ))
+            .child(action_button(
+                "drawer-bitrate",
+                &format!("RTMP: {}k", self.stream_config.bitrate_kbps),
+                theme::BG_BUTTON,
+                |this, cx| {
+                    this.stream_config.bitrate_kbps = if this.stream_config.bitrate_kbps >= 9_000 {
+                        2_500
+                    } else {
+                        this.stream_config.bitrate_kbps + 1_500
+                    };
+                    this.status_message =
+                        format!("Stream bitrate: {} kbps", this.stream_config.bitrate_kbps);
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
+    /// Bottom dock 1: Audio Mixer (OBS style with blue slider + tri-color dB meter)
+    fn render_audio_mixer_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mic_active = self.audio_engine.is_mic_active();
         let sys_active = self.audio_engine.is_system_active();
         let mic_label = self
             .audio_devices
             .get(self.selected_mic_idx)
-            .map_or("No Mic", |d| d.name.as_str())
+            .map_or("Mic", |d| d.name.as_str())
             .chars()
             .take(10)
             .collect::<String>();
 
-        let header_actions = div()
-            .flex()
-            .gap(px(3.0))
-            .child(action_button(
-                "audio-dev-cycle",
-                &mic_label,
-                theme::BG_PANEL,
-                |this, cx| this.cycle_mic_device(cx),
-                cx,
-            ))
-            .child(action_button(
-                "audio-mic-toggle",
-                if mic_active { "Mic:ON" } else { "Mic:OFF" },
-                if mic_active {
-                    theme::STATUS_LIVE
-                } else {
-                    theme::BG_PANEL
-                },
-                |this, cx| this.toggle_mic_capture(cx),
-                cx,
-            ))
-            .child(action_button(
-                "audio-sys-toggle",
-                if sys_active { "Sys:ON" } else { "Sys:OFF" },
-                if sys_active {
-                    theme::STATUS_LIVE
-                } else {
-                    theme::BG_PANEL
-                },
-                |this, cx| this.toggle_system_audio(cx),
-                cx,
-            ))
-            .into_any_element();
-
         let mic_raw = self.audio_engine.mic_peak_raw();
         let sys_raw = self.audio_engine.system_peak_raw();
 
-        let channels = self
+        let channels: Vec<_> = self
             .state
             .audio_mixer
             .channels()
@@ -1831,31 +1783,41 @@ impl StudioView {
                     ..ch.filter
                 };
 
-                let raw_peak = if ch.id.as_str() == "audio-mic" {
-                    mic_raw
-                } else {
-                    sys_raw
-                };
+                let is_mic = ch.id.as_str() == "audio-mic";
+                let is_live = if is_mic { mic_active } else { sys_active };
+                let raw_peak = if is_mic { mic_raw } else { sys_raw };
                 let meter_percent = if ch.muted {
                     0
                 } else {
                     ((u16::from(raw_peak) * u16::from(ch.volume_percent)) / 100) as u8
                 };
-                let meter_color = if meter_percent > 85 {
-                    theme::STATUS_RECORDING
-                } else if meter_percent > 65 {
-                    theme::STATUS_WARNING
+
+                // Convert 0..=100% into approximate OBS-style dB readout.
+                let db_text = if ch.muted || ch.volume_percent == 0 {
+                    "-inf dB".to_owned()
+                } else if ch.volume_percent == 100 {
+                    "0.0 dB".to_owned()
                 } else {
-                    theme::STATUS_LIVE
+                    let db = 20.0 * (f32::from(ch.volume_percent) / 100.0).log10();
+                    format!("{db:.1} dB")
                 };
+
+                let total_w = 240.0_f32;
+                let vol_w = (f32::from(ch.volume_percent) / 100.0) * total_w;
+                let green_w = ((f32::from(meter_percent.min(70)) / 100.0) * total_w).max(0.0);
+                let yellow_w = ((f32::from(meter_percent.saturating_sub(70).min(18)) / 100.0)
+                    * total_w)
+                    .max(0.0);
+                let red_w =
+                    ((f32::from(meter_percent.saturating_sub(88)) / 100.0) * total_w).max(0.0);
 
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .p(px(6.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(theme::BG_ELEVATED))
+                    .pb(px(6.0))
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
                     .child(
                         div()
                             .flex()
@@ -1863,59 +1825,82 @@ impl StudioView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(ch.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(ch.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(if is_live {
+                                                theme::OBS_BLUE
+                                            } else {
+                                                theme::BG_BUTTON
+                                            }))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(if is_live { "Active" } else { "Global" }),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(if ch.muted {
-                                        "MUTED".to_owned()
-                                    } else {
-                                        format!("{}% · {}dB", ch.volume_percent, meter_percent)
-                                    }),
+                                    .child(db_text),
                             ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(5.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(theme::BG_PREVIEW_STAGE))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(f32::from(meter_percent) * 1.8))
-                                    .bg(rgb(meter_color)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(rgb(theme::BG_PREVIEW_STAGE))
-                            .overflow_hidden()
-                            .child(div().h_full().w(px(f32::from(ch.volume_percent) * 1.8)).bg(
-                                rgb(if ch.muted {
-                                    theme::TEXT_MUTED
-                                } else {
-                                    theme::ACCENT_BLUE
-                                }),
-                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
+                            .gap(px(6.0))
+                            .child(action_button(
+                                ("audio-mute", idx),
+                                if ch.muted { "🔇" } else { "🔊" },
+                                if ch.muted {
+                                    theme::STATUS_MUTED_RED
+                                } else {
+                                    theme::BG_DOCK
+                                },
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioMuted {
+                                            channel_id: mute_id.clone(),
+                                            muted: next_muted,
+                                        },
+                                        "Toggled mute",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w(px(total_w))
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(theme::BG_INSET))
+                                    .child(div().h_full().w(px(vol_w)).rounded(px(3.0)).bg(rgb(
+                                        if ch.muted {
+                                            theme::TEXT_MUTED
+                                        } else {
+                                            theme::OBS_SLIDER_TRACK
+                                        },
+                                    ))),
+                            )
                             .child(action_button(
                                 ("audio-dec", idx),
-                                "-10%",
-                                theme::BG_PANEL,
+                                "-",
+                                theme::BG_BUTTON,
                                 move |this, cx| {
                                     this.dispatch(
                                         AppCommand::SetAudioVolume {
@@ -1930,8 +1915,8 @@ impl StudioView {
                             ))
                             .child(action_button(
                                 ("audio-inc", idx),
-                                "+10%",
-                                theme::BG_PANEL,
+                                "+",
+                                theme::BG_BUTTON,
                                 move |this, cx| {
                                     this.dispatch(
                                         AppCommand::SetAudioVolume {
@@ -1945,32 +1930,12 @@ impl StudioView {
                                 cx,
                             ))
                             .child(action_button(
-                                ("audio-mute", idx),
-                                if ch.muted { "Unmute" } else { "Mute" },
-                                if ch.muted {
-                                    theme::STATUS_MUTED_RED
-                                } else {
-                                    theme::BG_PANEL
-                                },
-                                move |this, cx| {
-                                    this.dispatch(
-                                        AppCommand::SetAudioMuted {
-                                            channel_id: mute_id.clone(),
-                                            muted: next_muted,
-                                        },
-                                        "Toggled mute",
-                                        cx,
-                                    );
-                                },
-                                cx,
-                            ))
-                            .child(action_button(
                                 ("audio-dsp", idx),
-                                if ch.filter.enabled { "DSP:ON" } else { "DSP" },
+                                if ch.filter.enabled { "DSP" } else { "·" },
                                 if ch.filter.enabled {
-                                    theme::ACCENT_BLUE_SOFT
+                                    theme::OBS_BLUE_SELECTED
                                 } else {
-                                    theme::BG_PANEL
+                                    theme::BG_BUTTON
                                 },
                                 move |this, cx| {
                                     this.dispatch(
@@ -1985,75 +1950,243 @@ impl StudioView {
                                 cx,
                             )),
                     )
-            });
+                    .child(
+                        div()
+                            .flex()
+                            .w(px(total_w))
+                            .h(px(6.0))
+                            .ml(px(30.0))
+                            .bg(rgb(theme::BG_INSET))
+                            .overflow_hidden()
+                            .child(div().h_full().w(px(green_w)).bg(rgb(theme::METER_GREEN)))
+                            .child(div().h_full().w(px(yellow_w)).bg(rgb(theme::METER_YELLOW)))
+                            .child(div().h_full().w(px(red_w)).bg(rgb(theme::METER_RED))),
+                    )
+                    .child(
+                        div()
+                            .ml(px(30.0))
+                            .text_size(px(9.0))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("-60    -48    -36    -24    -18    -12     -6      0"),
+                    )
+            })
+            .collect();
 
-        panel_shell("Audio Mixer", Some(header_actions)).child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .p(px(6.0))
-                .gap(px(5.0))
-                .children(channels),
-        )
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.0))
+            .py(px(4.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("0 hidden"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(4.0))
+                    .child(action_button(
+                        "audio-dev-cycle",
+                        &mic_label,
+                        theme::BG_BUTTON,
+                        |this, cx| this.cycle_mic_device(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "audio-mic-toggle",
+                        if mic_active { "Mic: ON" } else { "Mic: OFF" },
+                        if mic_active {
+                            theme::STATUS_LIVE
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| this.toggle_mic_capture(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "audio-sys-toggle",
+                        if sys_active { "Sys: ON" } else { "Sys: OFF" },
+                        if sys_active {
+                            theme::STATUS_LIVE
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| this.toggle_system_audio(cx),
+                        cx,
+                    )),
+            );
+
+        dock_shell("Audio Mixer", None)
+            .flex_1()
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .gap(px(6.0))
+                    .children(channels),
+            )
+            .child(footer)
     }
 
-    fn render_controls_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Bottom dock 2: Scene Transitions (OBS style)
+    fn render_transitions_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let transition = self.state.scenes.transition;
+
+        dock_shell("Scene Transitions", None)
+            .w(px(270.0))
+            .h_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .p(px(10.0))
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("transition-select")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(theme::BG_BUTTON))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                let next = SceneTransition {
+                                    kind: this.state.scenes.transition.kind.next(),
+                                    duration_ms: this.state.scenes.transition.duration_ms,
+                                };
+                                this.dispatch(
+                                    AppCommand::SetTransition { transition: next },
+                                    "Updated transition",
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(transition.kind.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("▾"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child("Duration"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(theme::BG_INSET))
+                                            .border_1()
+                                            .border_color(rgb(theme::BORDER_SUBTLE))
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!("{} ms", transition.duration_ms)),
+                                    )
+                                    .child(action_button(
+                                        "trans-dur-dec",
+                                        "∨",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            let next = SceneTransition {
+                                                kind: this.state.scenes.transition.kind,
+                                                duration_ms: this
+                                                    .state
+                                                    .scenes
+                                                    .transition
+                                                    .duration_ms
+                                                    .saturating_sub(50)
+                                                    .max(50),
+                                            };
+                                            this.dispatch(
+                                                AppCommand::SetTransition { transition: next },
+                                                "Updated transition duration",
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "trans-dur-inc",
+                                        "∧",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            let next = SceneTransition {
+                                                kind: this.state.scenes.transition.kind,
+                                                duration_ms: (this
+                                                    .state
+                                                    .scenes
+                                                    .transition
+                                                    .duration_ms
+                                                    + 50)
+                                                    .min(2000),
+                                            };
+                                            this.dispatch(
+                                                AppCommand::SetTransition { transition: next },
+                                                "Updated transition duration",
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    )),
+                            ),
+                    ),
+            )
+    }
+
+    /// Bottom dock 3: Controls (OBS style stacked buttons)
+    fn render_controls_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_recording = self.state.recording_state == RecordingState::Recording;
         let is_streaming = self.state.streaming_state == StreamingState::Live;
         let vcam_active = self.vcam_sink.state() == VirtualCameraState::Active;
-        let container_label = match self.recording_container {
+        let format_label = match self.recording_container {
             OutputContainer::Mkv => "MKV",
             OutputContainer::Mp4 => "MP4",
         };
 
-        let header_actions = div()
-            .flex()
-            .gap(px(3.0))
-            .child(action_button(
-                "ctrl-format",
-                container_label,
-                theme::BG_PANEL,
-                |this, cx| this.toggle_container(cx),
-                cx,
-            ))
-            .child(action_button(
-                "ctrl-bitrate",
-                &format!("{}k", self.stream_config.bitrate_kbps),
-                theme::BG_PANEL,
-                |this, cx| {
-                    this.stream_config.bitrate_kbps = if this.stream_config.bitrate_kbps >= 9_000 {
-                        2_500
-                    } else {
-                        this.stream_config.bitrate_kbps + 1_500
-                    };
-                    this.status_message =
-                        format!("Stream bitrate: {} kbps", this.stream_config.bitrate_kbps);
-                    cx.notify();
-                },
-                cx,
-            ))
-            .into_any_element();
-
-        panel_shell("Controls", Some(header_actions)).child(
+        dock_shell("Controls", None).w(px(230.0)).h_full().child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .p(px(6.0))
-                .gap(px(5.0))
-                .child(control_button(
-                    "ctrl-record",
-                    if is_recording {
-                        "Stop Recording"
-                    } else {
-                        "Start Recording"
-                    },
-                    is_recording,
-                    theme::STATUS_RECORDING,
-                    |this, cx| this.toggle_recording(cx),
-                    cx,
-                ))
+                .p(px(8.0))
+                .gap(px(6.0))
                 .child(control_button(
                     "ctrl-stream",
                     if is_streaming {
@@ -2066,83 +2199,136 @@ impl StudioView {
                     |this, cx| this.toggle_streaming(cx),
                     cx,
                 ))
+                .child(control_button(
+                    "ctrl-record",
+                    if is_recording {
+                        "Stop Recording"
+                    } else {
+                        "Start Recording"
+                    },
+                    is_recording,
+                    theme::STATUS_RECORDING,
+                    |this, cx| this.toggle_recording(cx),
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(4.0))
-                        .child(action_button(
-                            "ctrl-replay-arm",
-                            if self.replay_active {
-                                "Replay: ON"
-                            } else {
-                                "Replay: OFF"
-                            },
-                            if self.replay_active {
-                                theme::ACCENT_BLUE_SOFT
-                            } else {
-                                theme::BG_ELEVATED
-                            },
-                            |this, cx| this.toggle_replay_buffer(cx),
-                            cx,
-                        ))
-                        .child(action_button(
-                            "ctrl-replay-save",
-                            "Save Replay",
-                            theme::BG_ELEVATED,
-                            |this, cx| this.save_replay_now(cx),
-                            cx,
-                        ))
-                        .child(action_button(
+                        .child(div().flex_1().child(control_button(
                             "ctrl-vcam",
-                            if vcam_active { "VCam: ON" } else { "VCam" },
                             if vcam_active {
-                                theme::STATUS_LIVE
+                                "Stop Virtual Camera"
                             } else {
-                                theme::BG_ELEVATED
+                                "Start Virtual Camera"
                             },
+                            vcam_active,
+                            theme::OBS_BLUE,
                             |this, cx| this.toggle_virtual_camera(cx),
                             cx,
+                        )))
+                        .child(action_button(
+                            "ctrl-format",
+                            format_label,
+                            theme::BG_BUTTON,
+                            |this, cx| this.toggle_container(cx),
+                            cx,
                         )),
-                ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().flex_1().child(control_button(
+                            "ctrl-replay-arm",
+                            if self.replay_active {
+                                "Replay Buffer: ON"
+                            } else {
+                                "Replay Buffer"
+                            },
+                            self.replay_active,
+                            theme::OBS_BLUE_SELECTED,
+                            |this, cx| this.toggle_replay_buffer(cx),
+                            cx,
+                        )))
+                        .child(action_button(
+                            "ctrl-replay-save",
+                            "Save",
+                            theme::BG_BUTTON,
+                            |this, cx| this.save_replay_now(cx),
+                            cx,
+                        )),
+                )
+                .child(control_button(
+                    "ctrl-settings",
+                    if self.show_settings {
+                        "Close Settings"
+                    } else {
+                        "Settings"
+                    },
+                    self.show_settings,
+                    theme::OBS_BLUE_SELECTED,
+                    |this, cx| {
+                        this.show_settings = !this.show_settings;
+                        cx.notify();
+                    },
+                    cx,
+                )),
         )
     }
 
+    /// OBS bottom status bar
     fn render_status_bar(&self) -> impl IntoElement {
-        let rec_label = match self.state.recording_state {
-            RecordingState::Recording => "REC: ON",
-            RecordingState::Stopped => "REC: OFF",
-            RecordingState::Starting | RecordingState::Stopping => "REC: ...",
-        };
-        let live_label = if let Some(ref streamer) = self.streamer {
+        let rec_secs = self
+            .recording_started_at
+            .map_or(0, |t| t.elapsed().as_secs());
+        let rec_time = format_hms(rec_secs);
+
+        let (live_secs, live_active) = if let Some(ref streamer) = self.streamer {
             let stats = streamer.stats();
-            format!(
-                "LIVE: {} ({}s · {} sent · {} drop · {} reconn)",
-                if stats.connected { "ON" } else { "RECONN" },
-                stats.uptime_ms / 1000,
-                stats.frames_sent,
-                stats.frames_dropped,
-                stats.reconnects
-            )
+            (stats.uptime_ms / 1000, stats.connected)
         } else {
-            "LIVE: OFF".to_owned()
+            (0, false)
         };
+        let live_time = format_hms(live_secs);
+        let (codec_name, _) = self
+            .available_encoders
+            .resolve_codec(self.state.config.encoder, false);
 
         div()
             .flex()
             .items_center()
             .justify_between()
             .w_full()
-            .px(px(14.0))
-            .py(px(6.0))
-            .bg(rgb(theme::BG_PANEL))
+            .px(px(12.0))
+            .py(px(4.0))
+            .bg(rgb(theme::BG_DOCK))
             .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .text_size(px(11.0))
             .child(
+                div().flex().items_center().gap(px(10.0)).child(
+                    div()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(self.status_message.clone()),
+                ),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .text_color(rgb(if live_active {
+                                theme::STATUS_LIVE
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }))
+                            .child(format!("LIVE: {live_time}")),
+                    )
                     .child(
                         div()
                             .text_color(rgb(
@@ -2152,37 +2338,70 @@ impl StudioView {
                                     theme::TEXT_SECONDARY
                                 },
                             ))
-                            .child(rec_label),
+                            .child(format!("REC: {rec_time}")),
                     )
-                    .child(
-                        div()
-                            .text_color(rgb(
-                                if self.state.streaming_state == StreamingState::Live {
-                                    theme::STATUS_LIVE
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                },
-                            ))
-                            .child(live_label),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(self.status_message.clone()),
-                    ),
+                    .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(format!(
+                        "{codec_name} · {}",
+                        platform::active_platform_name()
+                    )))
+                    .child(div().text_color(rgb(theme::TEXT_PRIMARY)).child(format!(
+                        "{:.2} / {} FPS",
+                        self.state.config.fps as f32, self.state.config.fps
+                    ))),
             )
-            .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(format!(
-                "{} fps · {}x{}",
-                self.state.config.fps,
-                self.state.config.canvas_width,
-                self.state.config.canvas_height
-            )))
     }
+}
+
+fn format_hms(total_secs: u64) -> String {
+    let hrs = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    format!("{hrs:02}:{mins:02}:{secs:02}")
 }
 
 impl gpui::Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div()
+        let mut right_col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .child(self.render_preview_stage(window, cx))
+            .child(self.render_context_bar(cx));
+
+        if self.show_properties {
+            right_col = right_col.child(self.render_properties_drawer(cx));
+        }
+        if self.show_settings {
+            right_col = right_col.child(self.render_targets_drawer(cx));
+        }
+
+        let right_col = right_col.child(
+            div()
+                .flex()
+                .w_full()
+                .h(px(236.0))
+                .p(px(6.0))
+                .gap(px(6.0))
+                .bg(rgb(theme::BG_APP))
+                .child(self.render_audio_mixer_dock(cx))
+                .child(self.render_transitions_dock(cx))
+                .child(self.render_controls_dock(cx)),
+        );
+
+        let left_sidebar = div()
+            .flex()
+            .flex_col()
+            .w(px(250.0))
+            .h_full()
+            .p(px(6.0))
+            .pr(px(0.0))
+            .gap(px(6.0))
+            .bg(rgb(theme::BG_APP))
+            .child(self.render_scenes_dock(cx))
+            .child(self.render_sources_dock(cx));
+
+        div()
             .id("studio-root")
             .flex()
             .flex_col()
@@ -2192,26 +2411,14 @@ impl gpui::Render for StudioView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(event, cx);
             }))
-            .child(self.render_toolbar(cx))
-            .child(self.render_target_bar(cx));
-
-        if self.show_onboarding {
-            root = root.child(self.render_onboarding_banner());
-        }
-
-        root.child(self.render_preview_canvas(window))
             .child(
                 div()
                     .flex()
+                    .flex_1()
                     .w_full()
-                    .h(px(235.0))
-                    .px(px(10.0))
-                    .pb(px(10.0))
-                    .gap(px(8.0))
-                    .child(self.render_scenes_panel(cx))
-                    .child(self.render_sources_panel(cx))
-                    .child(self.render_audio_mixer_panel(cx))
-                    .child(self.render_controls_panel(cx)),
+                    .min_h(px(0.0))
+                    .child(left_sidebar)
+                    .child(right_col),
             )
             .child(self.render_status_bar())
     }
@@ -2222,13 +2429,13 @@ impl gpui::Render for StudioView {
 /// Logs any window creation failure and quits the application cleanly instead of
 /// silently dropping the error.
 pub(crate) fn open_main_window(cx: &mut App, state: AppState) {
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(1220.0), px(790.0)), cx);
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(1260.0), px(800.0)), cx);
 
     let task = cx.open_window(
         gpui::WindowOptions {
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("rustyOBS Studio".into()),
+                title: Some("RustyOBS".into()),
                 ..Default::default()
             }),
             ..Default::default()

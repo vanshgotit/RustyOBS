@@ -1,4 +1,4 @@
-//! Reusable panel and button builders for the Phase 1 Studio UI.
+//! Reusable OBS-style dock containers and flat/control button builders.
 
 use gpui::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement,
@@ -7,15 +7,15 @@ use gpui::{
 
 use super::{StudioView, theme};
 
-/// Creates a styled panel container with a header title and body.
-pub(crate) fn panel_shell(title: &str, header_right: Option<AnyElement>) -> Div {
+/// Creates an OBS-style dock container with a compact header bar.
+pub(crate) fn dock_shell(title: &str, header_right: Option<AnyElement>) -> Div {
     let mut header = div()
         .flex()
         .items_center()
         .justify_between()
         .px(px(10.0))
-        .py(px(7.0))
-        .bg(rgb(theme::BG_ELEVATED))
+        .py(px(5.0))
+        .bg(rgb(theme::BG_DOCK_HEADER))
         .border_b_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
         .child(
@@ -32,18 +32,15 @@ pub(crate) fn panel_shell(title: &str, header_right: Option<AnyElement>) -> Div 
     div()
         .flex()
         .flex_col()
-        .flex_1()
-        .min_w(px(180.0))
-        .h_full()
-        .bg(rgb(theme::BG_PANEL))
+        .bg(rgb(theme::BG_DOCK))
         .border_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .overflow_hidden()
         .child(header)
 }
 
-/// Creates a compact clickable action button bound to [`StudioView`].
+/// Creates a compact OBS-style flat action button (e.g. `+`, `-`, `^`, `v`, toolbar pills).
 pub(crate) fn action_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -57,8 +54,6 @@ pub(crate) fn action_button(
         .py(px(4.0))
         .rounded(px(4.0))
         .bg(rgb(bg_hex))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
         .text_size(px(11.0))
         .text_color(rgb(theme::TEXT_PRIMARY))
         .cursor_pointer()
@@ -68,7 +63,7 @@ pub(crate) fn action_button(
         .child(label.to_owned())
 }
 
-/// Creates a full-width studio control button (Recording, Streaming, Capture).
+/// Creates a full-width OBS Controls dock button (`Start Streaming`, `Start Recording`, etc.).
 pub(crate) fn control_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -77,11 +72,7 @@ pub(crate) fn control_button(
     on_click: impl Fn(&mut StudioView, &mut Context<StudioView>) + 'static,
     cx: &mut Context<StudioView>,
 ) -> impl IntoElement {
-    let bg = if active {
-        active_bg
-    } else {
-        theme::BG_ELEVATED
-    };
+    let bg = if active { active_bg } else { theme::BG_BUTTON };
 
     div()
         .id(id)
@@ -89,9 +80,9 @@ pub(crate) fn control_button(
         .items_center()
         .justify_center()
         .w_full()
-        .py(px(8.0))
+        .py(px(6.0))
         .px(px(10.0))
-        .rounded(px(5.0))
+        .rounded(px(4.0))
         .bg(rgb(bg))
         .border_1()
         .border_color(rgb(if active {
