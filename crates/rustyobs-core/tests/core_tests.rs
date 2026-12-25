@@ -418,6 +418,7 @@ fn preview_renderer_aspect_fit_and_multi_source_compositing() {
                 height: 0.15,
                 preserve_aspect: false,
                 crop: SourceCrop::default(),
+                ..SourceTransform::default()
             },
         })
         .unwrap();
@@ -438,6 +439,7 @@ fn preview_renderer_aspect_fit_and_multi_source_compositing() {
                 height: 0.3,
                 preserve_aspect: true,
                 crop: SourceCrop::default(),
+                ..SourceTransform::default()
             },
         })
         .unwrap();
@@ -598,6 +600,7 @@ fn phase_6_crop_duplication_transitions_and_persistence() {
                     right: 0.1,
                     bottom: 0.2,
                 },
+                ..SourceTransform::default()
             },
         })
         .unwrap();
@@ -704,6 +707,7 @@ fn phase_9_filters_hotkeys_replay_webcam_vcam_profiles_and_plugin_isolation() {
         noise_gate_threshold: 0.02,
         gain_db: 6.0,
         compressor_ratio: 4.0,
+        ..AudioFilterConfig::default()
     }
     .process_in_place(&mut audio);
     assert_eq!(audio[0], 0.0);
@@ -715,6 +719,7 @@ fn phase_9_filters_hotkeys_replay_webcam_vcam_profiles_and_plugin_isolation() {
         brightness: 0.1,
         contrast: 1.2,
         opacity: 0.5,
+        ..VideoFilterConfig::default()
     }
     .apply_in_place(&mut pixels);
     assert_eq!(pixels[3], 100);
@@ -823,6 +828,7 @@ fn output_frame_compositor_combines_screen_webcam_and_overlay() {
                 height: 0.5,
                 preserve_aspect: true,
                 crop: SourceCrop::default(),
+                ..SourceTransform::default()
             },
         })
         .unwrap();
@@ -855,4 +861,96 @@ fn output_frame_compositor_combines_screen_webcam_and_overlay() {
     // Bottom-right pixel (7, 7) comes from webcam PiP.
     let br = ((7 * 8) + 7) * 4;
     assert_eq!(&out.bytes[br..br + 4], &[200, 100, 50, 255]);
+}
+
+#[test]
+fn phase_10_partial_features_parity() {
+    use rustyobs_core::video::VideoFilterConfig;
+    use rustyobs_core::{AudioFilterConfig, ProfileManager, SceneTransition, TransitionKind};
+
+    // 1. Per-scene transition override + directional Swipe/Slide transitions
+    let mut state = AppState::default();
+    let scene_a = state.scenes.active_scene_id().unwrap().clone();
+    let scene_b = match &state
+        .apply(AppCommand::CreateScene {
+            name: "Scene B".to_owned(),
+        })
+        .unwrap()[0]
+    {
+        AppEvent::SceneCreated { scene_id, .. } => scene_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    let custom_tr = SceneTransition {
+        kind: TransitionKind::SwipeLeft,
+        duration_ms: 400,
+    };
+    state
+        .apply(AppCommand::SetSceneTransitionOverride {
+            scene_id: scene_b.clone(),
+            transition: Some(custom_tr),
+        })
+        .unwrap();
+    assert_eq!(
+        state.scenes.effective_transition(&scene_a),
+        state.scenes.transition
+    );
+    assert_eq!(state.scenes.effective_transition(&scene_b), custom_tr);
+    assert_eq!(TransitionKind::SwipeLeft.label(), "Swipe Left");
+
+    // 2. Transform rotation clamping
+    let rotated = SourceTransform {
+        rotation_deg: -45.0,
+        ..SourceTransform::default()
+    }
+    .clamped();
+    assert!((rotated.rotation_deg - 315.0).abs() < 0.01);
+
+    // 3. AudioFilterConfig invert polarity + expander
+    let mut samples = [0.5_f32, -0.5_f32, 0.005_f32];
+    AudioFilterConfig {
+        enabled: true,
+        invert_polarity: true,
+        expander_ratio: 2.0,
+        noise_gate_threshold: 0.01,
+        ..AudioFilterConfig::default()
+    }
+    .process_in_place(&mut samples);
+    assert!(samples[0] < 0.0);
+    assert!(samples[1] > 0.0);
+    assert_eq!(samples[2], 0.0);
+
+    // 4. VideoFilterConfig gamma/saturation/hue/opacity
+    let mut rgba = [200_u8, 100, 50, 200];
+    VideoFilterConfig {
+        enabled: true,
+        gamma: 1.2,
+        saturation: 0.0,
+        opacity: 0.5,
+        ..VideoFilterConfig::default()
+    }
+    .apply_in_place(&mut rgba);
+    // Desaturated (saturation = 0.0) makes R == G == B within rounding
+    assert!((i16::from(rgba[0]) - i16::from(rgba[1])).abs() <= 1);
+    assert!((i16::from(rgba[1]) - i16::from(rgba[2])).abs() <= 1);
+    assert!(rgba[3] <= 105);
+
+    // 5. ProfileManager full CRUD
+    let mut pm = ProfileManager::default();
+    pm.duplicate_profile("Default", "Streaming").unwrap();
+    pm.rename_profile("Streaming", "Podcast").unwrap();
+    pm.select_profile("Podcast").unwrap();
+    assert_eq!(pm.active_name(), "Podcast");
+    pm.remove_profile("Podcast").unwrap();
+    assert_ne!(pm.active_name(), "Podcast");
+
+    // 6. AppConfig recording_dir & show_cursor TOML roundtrip
+    let cfg = AppConfig {
+        show_cursor: false,
+        ..AppConfig::default()
+    };
+    let toml_str = cfg.to_toml_string().unwrap();
+    let parsed = AppConfig::from_toml_str(&toml_str).unwrap();
+    assert!(!parsed.show_cursor);
+    assert_eq!(parsed.recording_dir, cfg.recording_dir);
 }

@@ -186,6 +186,17 @@ impl AppState {
                 self.scenes.transition = transition;
                 Ok(vec![AppEvent::TransitionChanged { transition }])
             }
+            AppCommand::SetSceneTransitionOverride {
+                scene_id,
+                transition,
+            } => {
+                self.scenes
+                    .set_scene_transition_override(&scene_id, transition)?;
+                Ok(vec![AppEvent::SceneTransitionOverrideChanged {
+                    scene_id,
+                    transition,
+                }])
+            }
             AppCommand::AddSource { scene_id, name } => {
                 let (source_id, stored_name) = self.scenes.add_source(&scene_id, name)?;
                 Ok(vec![AppEvent::SourceAdded {

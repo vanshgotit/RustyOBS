@@ -53,10 +53,21 @@ const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 enum TransformOp {
     Move(f32, f32),
     Resize(f32),
+    Rotate(f32),
+    Center,
     CropStep(f32),
     ResetCrop,
     ToggleAspect,
     Reset,
+}
+
+const TOAST_DURATION: Duration = Duration::from_secs(6);
+
+struct ToastNotification {
+    title: String,
+    detail: String,
+    is_error: bool,
+    expires_at: Instant,
 }
 
 /// Root GPUI view styled after OBS Studio.
@@ -98,7 +109,10 @@ pub(crate) struct StudioView {
     show_properties: bool,
     show_settings: bool,
     studio_mode: bool,
+    theme_variant: theme::ThemeVariant,
+    copied_transform: Option<SourceTransform>,
     status_message: String,
+    toast: Option<ToastNotification>,
 }
 
 impl StudioView {
@@ -175,8 +189,43 @@ impl StudioView {
             show_properties: false,
             show_settings: false,
             studio_mode: false,
+            theme_variant: theme::ThemeVariant::Yami,
+            copied_transform: None,
             status_message,
+            toast: None,
         }
+    }
+
+    fn show_toast(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let expires_at = Instant::now() + TOAST_DURATION;
+        self.toast = Some(ToastNotification {
+            title: title.into(),
+            detail: detail.into(),
+            is_error,
+            expires_at,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.expires_at <= Instant::now())
+                {
+                    view.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_targets(&mut self, cx: &mut Context<Self>) {
@@ -391,7 +440,7 @@ impl StudioView {
         let config = CaptureConfig {
             target,
             target_fps: self.state.config.fps.clamp(1, 60),
-            show_cursor: true,
+            show_cursor: self.state.config.show_cursor,
         };
 
         if let Err(err) = self.capture_backend.start(config) {
@@ -639,6 +688,13 @@ impl StudioView {
                 next.width += delta;
                 next.height += delta;
             }
+            TransformOp::Rotate(deg) => {
+                next.rotation_deg = (next.rotation_deg + deg).rem_euclid(360.0);
+            }
+            TransformOp::Center => {
+                next.x = (1.0 - next.width) * 0.5;
+                next.y = (1.0 - next.height) * 0.5;
+            }
             TransformOp::CropStep(delta) => {
                 next.crop.left += delta;
                 next.crop.right += delta;
@@ -836,25 +892,28 @@ impl StudioView {
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
         if self.state.recording_state == RecordingState::Recording {
             self.recording_started_at = None;
+            let mut stop_label = "Recording stopped".to_owned();
             if let Some(recorder) = self.recorder.take() {
                 match recorder.stop() {
                     Ok(summary) => {
-                        self.status_message = format!(
-                            "Saved {} [{} hw={}] ({} frames, {} KB)",
-                            summary.output_path.display(),
+                        let saved_path = summary.output_path.display().to_string();
+                        stop_label = format!(
+                            "Saved {saved_path} [{} hw={}] ({} frames, {} KB)",
                             summary.codec_used,
                             summary.hardware_accelerated,
                             summary.frames_encoded,
                             summary.bytes_written / 1024
                         );
+                        self.show_toast("Recording saved", saved_path, false, cx);
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "recording stop failed");
-                        self.status_message = err.to_string();
+                        stop_label = err.to_string();
+                        self.show_toast("Recording stop failed", stop_label.clone(), true, cx);
                     }
                 }
             }
-            self.dispatch(AppCommand::StopRecording, "Recording stopped", cx);
+            self.dispatch(AppCommand::StopRecording, &stop_label, cx);
             return;
         }
 
@@ -884,6 +943,7 @@ impl StudioView {
         let include_audio =
             self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
         let rec_config = RecordingConfig {
+            output_dir: self.state.config.recording_dir.clone(),
             container: self.recording_container,
             encoder_profile: self.state.config.encoder,
             width,
@@ -1234,9 +1294,6 @@ impl StudioView {
                         if this.state.capture_state != CaptureState::Active {
                             this.start_capture_session(cx);
                         }
-                        if this.state.recording_state != RecordingState::Recording {
-                            this.toggle_recording(cx);
-                        }
                     }
                 },
                 cx,
@@ -1266,15 +1323,13 @@ impl StudioView {
                                     height: 0.26,
                                     preserve_aspect: true,
                                     crop: SourceCrop::default(),
+                                    ..SourceTransform::default()
                                 },
                             },
                             "Added webcam source",
                             cx,
                         );
                         this.start_webcam_if_needed(&device_id, cx);
-                        if this.state.recording_state != RecordingState::Recording {
-                            this.toggle_recording(cx);
-                        }
                     }
                 },
                 cx,
@@ -1301,14 +1356,12 @@ impl StudioView {
                                     height: 0.25,
                                     preserve_aspect: false,
                                     crop: SourceCrop::default(),
+                                    ..SourceTransform::default()
                                 },
                             },
                             "Added overlay layer",
                             cx,
                         );
-                        if this.state.recording_state != RecordingState::Recording {
-                            this.toggle_recording(cx);
-                        }
                     }
                 },
                 cx,
@@ -1377,6 +1430,48 @@ impl StudioView {
                                 new_index: idx + 1,
                             },
                             "Moved source down",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-top",
+                "⤒",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((scene_id, source_id, idx, _)) = this.selected_source_index()
+                        && idx > 0
+                    {
+                        this.dispatch(
+                            AppCommand::ReorderSource {
+                                scene_id,
+                                source_id,
+                                new_index: 0,
+                            },
+                            "Moved source to top",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-bottom",
+                "⤓",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((scene_id, source_id, idx, len)) = this.selected_source_index()
+                        && idx + 1 < len
+                    {
+                        this.dispatch(
+                            AppCommand::ReorderSource {
+                                scene_id,
+                                source_id,
+                                new_index: len - 1,
+                            },
+                            "Moved source to bottom",
                             cx,
                         );
                     }
@@ -1827,6 +1922,58 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
+                "xf-rotate",
+                "Rot +15°",
+                theme::BG_BUTTON,
+                |this, cx| this.apply_transform_op(TransformOp::Rotate(15.0), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-center",
+                "Center",
+                theme::BG_BUTTON,
+                |this, cx| this.apply_transform_op(TransformOp::Center, cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-copy",
+                "Copy",
+                theme::BG_BUTTON,
+                |this, cx| {
+                    if let Some(scene) = this.state.scenes.active_scene()
+                        && let Some(src_id) = this.selected_source_id.as_ref()
+                        && let Some(src) = scene.sources.iter().find(|s| &s.id == src_id)
+                    {
+                        this.copied_transform = Some(src.transform);
+                        this.status_message = "Copied source transform".to_owned();
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "xf-paste",
+                "Paste",
+                theme::BG_BUTTON,
+                |this, cx| {
+                    if let Some(transform) = this.copied_transform
+                        && let Some(scene) = this.state.scenes.active_scene()
+                        && let Some(source_id) = this.selected_source_id.clone()
+                    {
+                        this.dispatch(
+                            AppCommand::UpdateSourceTransform {
+                                scene_id: scene.id.clone(),
+                                source_id,
+                                transform,
+                            },
+                            "Pasted source transform",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
                 "xf-reset",
                 "Reset",
                 theme::BG_BUTTON,
@@ -1952,6 +2099,101 @@ impl StudioView {
                     theme::BG_BUTTON
                 },
                 |this, cx| this.toggle_replay_buffer(cx),
+                cx,
+            ))
+            .child(action_button(
+                "drawer-cursor",
+                if self.state.config.show_cursor {
+                    "Cursor: ON"
+                } else {
+                    "Cursor: OFF"
+                },
+                if self.state.config.show_cursor {
+                    theme::OBS_BLUE_SELECTED
+                } else {
+                    theme::BG_BUTTON
+                },
+                |this, cx| {
+                    this.state.config.show_cursor = !this.state.config.show_cursor;
+                    this.persist_workspace();
+                    this.status_message = format!(
+                        "Capture cursor: {}",
+                        if this.state.config.show_cursor {
+                            "shown"
+                        } else {
+                            "hidden"
+                        }
+                    );
+                    if this.state.capture_state == CaptureState::Active {
+                        this.start_capture_session(cx);
+                    } else {
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "drawer-theme",
+                &format!("Theme: {}", self.theme_variant.label()),
+                theme::BG_BUTTON,
+                |this, cx| {
+                    this.theme_variant = this.theme_variant.next();
+                    this.status_message = format!("Theme: {}", this.theme_variant.label());
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(action_button(
+                "drawer-rec-dir",
+                &format!(
+                    "Save Dir: {}",
+                    self.state
+                        .config
+                        .recording_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("rustyOBS")
+                ),
+                theme::BG_BUTTON,
+                |this, cx| {
+                    let default_dir = default_recordings_dir();
+                    let desktop = default_dir
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|h| h.join("Desktop"))
+                        .unwrap_or_else(|| default_dir.clone());
+                    this.state.config.recording_dir =
+                        if this.state.config.recording_dir == default_dir {
+                            desktop
+                        } else {
+                            default_dir
+                        };
+                    this.persist_workspace();
+                    this.show_toast(
+                        "Recording folder updated",
+                        this.state.config.recording_dir.display().to_string(),
+                        false,
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child(action_button(
+                "drawer-dup-profile",
+                "+ Dup Profile",
+                theme::BG_BUTTON,
+                |this, cx| {
+                    let src = this.profiles.active_name().to_owned();
+                    let next_name = format!("{src} ({})", this.profiles.profiles().len() + 1);
+                    match this.profiles.duplicate_profile(&src, &next_name) {
+                        Ok(()) => {
+                            let _ = this.profiles.select_profile(&next_name);
+                            this.status_message = format!("Duplicated profile -> {next_name}");
+                        }
+                        Err(err) => this.status_message = err.to_string(),
+                    }
+                    cx.notify();
+                },
                 cx,
             ))
     }
@@ -2384,7 +2626,58 @@ impl StudioView {
                                         cx,
                                     )),
                             ),
-                    ),
+                    )
+                    .child(action_button(
+                        "trans-scene-override",
+                        &match self
+                            .state
+                            .scenes
+                            .active_scene()
+                            .and_then(|s| s.transition_override)
+                        {
+                            Some(ov) => format!("Scene Override: {}", ov.kind.label()),
+                            None => "Scene Override: Global".to_owned(),
+                        },
+                        if self
+                            .state
+                            .scenes
+                            .active_scene()
+                            .and_then(|s| s.transition_override)
+                            .is_some()
+                        {
+                            theme::OBS_BLUE_SELECTED
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| {
+                            if let Some(scene) = this.state.scenes.active_scene() {
+                                let scene_id = scene.id.clone();
+                                let next_ov = match scene.transition_override {
+                                    None => Some(this.state.scenes.transition),
+                                    Some(ov) => {
+                                        let next_kind = ov.kind.next();
+                                        if next_kind == rustyobs_core::TransitionKind::Cut {
+                                            None
+                                        } else {
+                                            Some(SceneTransition {
+                                                kind: next_kind,
+                                                duration_ms: ov.duration_ms,
+                                            })
+                                        }
+                                    }
+                                };
+                                this.dispatch(
+                                    AppCommand::SetSceneTransitionOverride {
+                                        scene_id,
+                                        transition: next_ov,
+                                    },
+                                    "Updated scene transition override",
+                                    cx,
+                                );
+                            }
+                        },
+                        cx,
+                    )),
             )
     }
 
@@ -2601,12 +2894,13 @@ impl gpui::Render for StudioView {
             .child(self.render_scenes_dock(cx))
             .child(self.render_sources_dock(cx));
 
-        div()
+        let mut root = div()
             .id("studio-root")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::BG_APP))
+            .bg(rgb(self.theme_variant.bg_app()))
             .text_color(rgb(theme::TEXT_PRIMARY))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(event, cx);
@@ -2620,7 +2914,64 @@ impl gpui::Render for StudioView {
                     .child(left_sidebar)
                     .child(right_col),
             )
-            .child(self.render_status_bar())
+            .child(self.render_status_bar());
+
+        if let Some(ref toast) = self.toast {
+            let accent = if toast.is_error {
+                theme::STATUS_RECORDING
+            } else {
+                theme::OBS_BLUE_SELECTED
+            };
+            root = root.child(
+                div()
+                    .id("toast-notification")
+                    .absolute()
+                    .bottom(px(34.0))
+                    .right(px(14.0))
+                    .max_w(px(460.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme::BG_DOCK))
+                    .border_1()
+                    .border_color(rgb(accent))
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child(toast.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(toast.detail.clone()),
+                            ),
+                    )
+                    .child(action_button(
+                        "toast-dismiss",
+                        "✕",
+                        theme::BG_DOCK,
+                        |this, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+        }
+
+        root
     }
 }
 

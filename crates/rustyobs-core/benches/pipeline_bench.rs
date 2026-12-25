@@ -28,6 +28,7 @@ fn main() {
         brightness: 0.05,
         contrast: 1.1,
         opacity: 0.95,
+        ..VideoFilterConfig::default()
     };
     let t1 = Instant::now();
     for _ in 0..50 {
@@ -43,6 +44,7 @@ fn main() {
         noise_gate_threshold: 0.01,
         gain_db: 3.0,
         compressor_ratio: 2.0,
+        ..AudioFilterConfig::default()
     };
     let t2 = Instant::now();
     for _ in 0..1000 {

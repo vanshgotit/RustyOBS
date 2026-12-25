@@ -125,16 +125,28 @@ impl PreviewRenderer {
                     layer.opacity = t;
                 }
             }
-            TransitionKind::SlideLeft => {
+            TransitionKind::SlideLeft | TransitionKind::SwipeLeft => {
                 let offset = (1.0 - t) * preview_w;
                 for layer in &mut layers {
                     layer.bounds.x += offset;
                 }
             }
-            TransitionKind::SlideRight => {
+            TransitionKind::SlideRight | TransitionKind::SwipeRight => {
                 let offset = (1.0 - t) * preview_w;
                 for layer in &mut layers {
                     layer.bounds.x -= offset;
+                }
+            }
+            TransitionKind::SlideUp | TransitionKind::SwipeUp => {
+                let offset = (1.0 - t) * preview_h;
+                for layer in &mut layers {
+                    layer.bounds.y += offset;
+                }
+            }
+            TransitionKind::SlideDown | TransitionKind::SwipeDown => {
+                let offset = (1.0 - t) * preview_h;
+                for layer in &mut layers {
+                    layer.bounds.y -= offset;
                 }
             }
             TransitionKind::Zoom => {

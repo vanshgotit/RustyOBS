@@ -50,6 +50,8 @@ pub struct SourceTransform {
     pub preserve_aspect: bool,
     #[serde(default)]
     pub crop: SourceCrop,
+    #[serde(default)]
+    pub rotation_deg: f32,
 }
 
 impl Default for SourceTransform {
@@ -61,18 +63,24 @@ impl Default for SourceTransform {
             height: 1.0,
             preserve_aspect: true,
             crop: SourceCrop::default(),
+            rotation_deg: 0.0,
         }
     }
 }
 
 impl SourceTransform {
-    /// Clamps position, size, and crop to valid normalized canvas bounds.
+    /// Clamps position, size, crop, and rotation to valid normalized canvas bounds.
     #[must_use]
     pub fn clamped(self) -> Self {
         let width = self.width.clamp(0.1, 1.0);
         let height = self.height.clamp(0.1, 1.0);
         let x = self.x.clamp(0.0, (1.0 - width).max(0.0));
         let y = self.y.clamp(0.0, (1.0 - height).max(0.0));
+        let rotation_deg = if self.rotation_deg.is_finite() {
+            self.rotation_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
         Self {
             x,
             y,
@@ -80,6 +88,7 @@ impl SourceTransform {
             height,
             preserve_aspect: self.preserve_aspect,
             crop: self.crop.clamped(),
+            rotation_deg,
         }
     }
 }
@@ -92,6 +101,12 @@ pub enum TransitionKind {
     Fade,
     SlideLeft,
     SlideRight,
+    SlideUp,
+    SlideDown,
+    SwipeLeft,
+    SwipeRight,
+    SwipeUp,
+    SwipeDown,
     Zoom,
 }
 
@@ -104,6 +119,12 @@ impl TransitionKind {
             Self::Fade => "Fade",
             Self::SlideLeft => "Slide Left",
             Self::SlideRight => "Slide Right",
+            Self::SlideUp => "Slide Up",
+            Self::SlideDown => "Slide Down",
+            Self::SwipeLeft => "Swipe Left",
+            Self::SwipeRight => "Swipe Right",
+            Self::SwipeUp => "Swipe Up",
+            Self::SwipeDown => "Swipe Down",
             Self::Zoom => "Zoom",
         }
     }
@@ -115,7 +136,13 @@ impl TransitionKind {
             Self::Cut => Self::Fade,
             Self::Fade => Self::SlideLeft,
             Self::SlideLeft => Self::SlideRight,
-            Self::SlideRight => Self::Zoom,
+            Self::SlideRight => Self::SlideUp,
+            Self::SlideUp => Self::SlideDown,
+            Self::SlideDown => Self::SwipeLeft,
+            Self::SwipeLeft => Self::SwipeRight,
+            Self::SwipeRight => Self::SwipeUp,
+            Self::SwipeUp => Self::SwipeDown,
+            Self::SwipeDown => Self::Zoom,
             Self::Zoom => Self::Cut,
         }
     }
@@ -197,6 +224,8 @@ pub struct Scene {
     pub id: SceneId,
     pub name: String,
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub transition_override: Option<SceneTransition>,
 }
 
 impl Scene {
@@ -207,6 +236,7 @@ impl Scene {
             id,
             name: name.into(),
             sources: Vec::new(),
+            transition_override: None,
         }
     }
 }
@@ -331,6 +361,7 @@ impl SceneCollection {
             id: new_id.clone(),
             name: new_name.clone(),
             sources: duplicated_sources,
+            transition_override: original.transition_override,
         });
         Ok((new_id, new_name))
     }
@@ -385,6 +416,25 @@ impl SceneCollection {
         let target = new_index.min(self.scenes.len() - 1);
         move_item(&mut self.scenes, current, target);
         Ok(target)
+    }
+
+    /// Sets or clears a per-scene transition override.
+    pub fn set_scene_transition_override(
+        &mut self,
+        scene_id: &SceneId,
+        transition: Option<SceneTransition>,
+    ) -> Result<()> {
+        let scene = self.scene_mut(scene_id)?;
+        scene.transition_override = transition;
+        Ok(())
+    }
+
+    /// Returns the effective transition for `scene_id` (override if set, otherwise global).
+    #[must_use]
+    pub fn effective_transition(&self, scene_id: &SceneId) -> SceneTransition {
+        self.get(scene_id)
+            .and_then(|s| s.transition_override)
+            .unwrap_or(self.transition)
     }
 
     /// Adds a new live-capture source to the specified scene.

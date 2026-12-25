@@ -151,6 +151,10 @@ pub enum AppCommand {
     SetTransition {
         transition: SceneTransition,
     },
+    SetSceneTransitionOverride {
+        scene_id: SceneId,
+        transition: Option<SceneTransition>,
+    },
     AddSource {
         scene_id: SceneId,
         name: String,
@@ -223,6 +227,10 @@ pub enum AppEvent {
     },
     TransitionChanged {
         transition: SceneTransition,
+    },
+    SceneTransitionOverrideChanged {
+        scene_id: SceneId,
+        transition: Option<SceneTransition>,
     },
     SourceAdded {
         scene_id: SceneId,

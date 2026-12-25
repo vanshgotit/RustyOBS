@@ -24,6 +24,10 @@ pub struct AppConfig {
     pub encoder: EncoderProfile,
     #[serde(default = "default_replay_seconds")]
     pub replay_buffer_seconds: u32,
+    #[serde(default = "crate::encoder::default_recordings_dir")]
+    pub recording_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
 }
 
 const fn default_schema_version() -> u32 {
@@ -32,6 +36,10 @@ const fn default_schema_version() -> u32 {
 
 const fn default_replay_seconds() -> u32 {
     15
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -44,6 +52,8 @@ impl Default for AppConfig {
             container: OutputContainer::Mkv,
             encoder: EncoderProfile::AutoHardware,
             replay_buffer_seconds: 15,
+            recording_dir: crate::encoder::default_recordings_dir(),
+            show_cursor: true,
         }
     }
 }
@@ -204,6 +214,87 @@ impl ProfileManager {
                 name: trimmed,
                 config,
             });
+        }
+        Ok(())
+    }
+
+    /// Renames an existing profile.
+    pub fn rename_profile(&mut self, old_name: &str, new_name: impl Into<String>) -> Result<()> {
+        let trimmed = new_name.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(RustyObsError::InvalidConfiguration(
+                "profile name cannot be empty".to_owned(),
+            ));
+        }
+        if self.profiles.iter().any(|p| p.name == trimmed) {
+            return Err(RustyObsError::InvalidConfiguration(format!(
+                "profile already exists: {trimmed}"
+            )));
+        }
+        let profile = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.name == old_name)
+            .ok_or_else(|| {
+                RustyObsError::InvalidConfiguration(format!("profile not found: {old_name}"))
+            })?;
+        profile.name = trimmed.clone();
+        if self.active_profile == old_name {
+            self.active_profile = trimmed;
+        }
+        Ok(())
+    }
+
+    /// Duplicates an existing profile under `new_name`.
+    pub fn duplicate_profile(
+        &mut self,
+        source_name: &str,
+        new_name: impl Into<String>,
+    ) -> Result<()> {
+        let trimmed = new_name.into().trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(RustyObsError::InvalidConfiguration(
+                "profile name cannot be empty".to_owned(),
+            ));
+        }
+        if self.profiles.iter().any(|p| p.name == trimmed) {
+            return Err(RustyObsError::InvalidConfiguration(format!(
+                "profile already exists: {trimmed}"
+            )));
+        }
+        let cfg = self
+            .profiles
+            .iter()
+            .find(|p| p.name == source_name)
+            .ok_or_else(|| {
+                RustyObsError::InvalidConfiguration(format!("profile not found: {source_name}"))
+            })?
+            .config
+            .clone();
+        self.profiles.push(StudioProfile {
+            name: trimmed,
+            config: cfg,
+        });
+        Ok(())
+    }
+
+    /// Removes a profile by name (refusing to remove the last remaining profile).
+    pub fn remove_profile(&mut self, name: &str) -> Result<()> {
+        if self.profiles.len() <= 1 {
+            return Err(RustyObsError::InvalidConfiguration(
+                "cannot remove the last remaining profile".to_owned(),
+            ));
+        }
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| {
+                RustyObsError::InvalidConfiguration(format!("profile not found: {name}"))
+            })?;
+        self.profiles.remove(idx);
+        if self.active_profile == name {
+            self.active_profile = self.profiles[0].name.clone();
         }
         Ok(())
     }

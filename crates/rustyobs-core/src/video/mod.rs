@@ -125,6 +125,19 @@ pub struct VideoFilterConfig {
     pub contrast: f32,
     /// Layer opacity in `0.1..=1.0`.
     pub opacity: f32,
+    /// Gamma exponent in `0.5..=2.5` (`1.0` = neutral).
+    #[serde(default = "default_one")]
+    pub gamma: f32,
+    /// Saturation multiplier in `0.0..=2.0` (`1.0` = neutral).
+    #[serde(default = "default_one")]
+    pub saturation: f32,
+    /// Hue shift in degrees `-180.0..=180.0`.
+    #[serde(default)]
+    pub hue_shift_deg: f32,
+}
+
+const fn default_one() -> f32 {
+    1.0
 }
 
 impl Default for VideoFilterConfig {
@@ -134,25 +147,67 @@ impl Default for VideoFilterConfig {
             brightness: 0.0,
             contrast: 1.0,
             opacity: 1.0,
+            gamma: 1.0,
+            saturation: 1.0,
+            hue_shift_deg: 0.0,
         }
     }
 }
 
 impl VideoFilterConfig {
-    /// Applies brightness/contrast adjustments in-place on an `Rgba8` or `Bgra8` buffer.
+    /// Applies gamma, contrast, brightness, saturation, hue shift, and opacity in-place on `Rgba8` / `Bgra8`.
     pub fn apply_in_place(&self, bytes: &mut [u8]) {
         if !self.enabled {
             return;
         }
-        let b_offset = self.brightness.clamp(-0.5, 0.5) * 255.0;
+        let b_offset = self.brightness.clamp(-0.5, 0.5);
         let contrast = self.contrast.clamp(0.5, 2.0);
         let alpha_scale = self.opacity.clamp(0.1, 1.0);
+        let inv_gamma = 1.0 / self.gamma.clamp(0.5, 2.5);
+        let sat = self.saturation.clamp(0.0, 2.0);
+        let hue_rad = self.hue_shift_deg.clamp(-180.0, 180.0).to_radians();
+        let apply_gamma = (inv_gamma - 1.0).abs() > 0.001;
+        let apply_sat = (sat - 1.0).abs() > 0.001;
+        let apply_hue = hue_rad.abs() > 0.001;
+        let (sin_h, cos_h) = hue_rad.sin_cos();
 
         for px in bytes.chunks_exact_mut(4) {
-            for ch in &mut px[0..3] {
-                let centered = (f32::from(*ch) - 128.0) * contrast + 128.0 + b_offset;
-                *ch = centered.clamp(0.0, 255.0) as u8;
+            let mut r = f32::from(px[0]) / 255.0;
+            let mut g = f32::from(px[1]) / 255.0;
+            let mut b = f32::from(px[2]) / 255.0;
+
+            if apply_gamma {
+                r = r.max(0.0).powf(inv_gamma);
+                g = g.max(0.0).powf(inv_gamma);
+                b = b.max(0.0).powf(inv_gamma);
             }
+
+            r = (r - 0.5) * contrast + 0.5 + b_offset;
+            g = (g - 0.5) * contrast + 0.5 + b_offset;
+            b = (b - 0.5) * contrast + 0.5 + b_offset;
+
+            if apply_sat {
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = luma + (r - luma) * sat;
+                g = luma + (g - luma) * sat;
+                b = luma + (b - luma) * sat;
+            }
+
+            if apply_hue {
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let u = -0.14713 * r - 0.28886 * g + 0.436 * b;
+                let v = 0.615 * r - 0.51499 * g - 0.10001 * b;
+                let u2 = u * cos_h - v * sin_h;
+                let v2 = u * sin_h + v * cos_h;
+                r = luma + 1.13983 * v2;
+                g = luma - 0.39465 * u2 - 0.58060 * v2;
+                b = luma + 2.03211 * u2;
+            }
+
+            px[0] = (r * 255.0).clamp(0.0, 255.0) as u8;
+            px[1] = (g * 255.0).clamp(0.0, 255.0) as u8;
+            px[2] = (b * 255.0).clamp(0.0, 255.0) as u8;
+
             if alpha_scale < 0.999 {
                 px[3] = (f32::from(px[3]) * alpha_scale).clamp(0.0, 255.0) as u8;
             }
