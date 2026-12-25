@@ -1,11 +1,15 @@
 //! Core domain identifiers, lifecycle states, commands, and events.
 
+pub mod hotkeys;
+
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use self::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyMap};
+pub use crate::audio::AudioFilterConfig;
 pub use crate::error::{Result, RustyObsError};
-use crate::scenes::{SourceKind, SourceTransform};
+use crate::scenes::{SceneTransition, SourceKind, SourceTransform};
 
 /// Strongly-typed identifier for a [`crate::scenes::Scene`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -130,6 +134,9 @@ pub enum AppCommand {
     CreateScene {
         name: String,
     },
+    DuplicateScene {
+        scene_id: SceneId,
+    },
     DeleteScene {
         scene_id: SceneId,
     },
@@ -140,6 +147,9 @@ pub enum AppCommand {
     ReorderScene {
         scene_id: SceneId,
         new_index: usize,
+    },
+    SetTransition {
+        transition: SceneTransition,
     },
     AddSource {
         scene_id: SceneId,
@@ -178,6 +188,10 @@ pub enum AppCommand {
         channel_id: AudioChannelId,
         muted: bool,
     },
+    SetAudioFilter {
+        channel_id: AudioChannelId,
+        filter: AudioFilterConfig,
+    },
 }
 
 /// Structured events emitted after [`crate::AppState`] processes a command.
@@ -206,6 +220,9 @@ pub enum AppEvent {
     SceneReordered {
         scene_id: SceneId,
         new_index: usize,
+    },
+    TransitionChanged {
+        transition: SceneTransition,
     },
     SourceAdded {
         scene_id: SceneId,
@@ -238,5 +255,9 @@ pub enum AppEvent {
     AudioMutedChanged {
         channel_id: AudioChannelId,
         muted: bool,
+    },
+    AudioFilterChanged {
+        channel_id: AudioChannelId,
+        filter: AudioFilterConfig,
     },
 }

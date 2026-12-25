@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=RustyOBS
+Comment=Native Rust Streaming and Recording Studio
+Exec=rustyobs
+Terminal=false
+Categories=AudioVideo;Recorder;Video;
+StartupNotify=true

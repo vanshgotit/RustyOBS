@@ -12,6 +12,7 @@ pub mod core;
 pub mod encoder;
 pub mod error;
 pub mod platform;
+pub mod plugins;
 pub mod renderer;
 pub mod scenes;
 pub mod streaming;
@@ -19,17 +20,26 @@ pub mod video;
 
 pub use crate::app::AppState;
 pub use crate::audio::{
-    AudioBuffer, AudioCaptureEvent, AudioChannel, AudioDeviceInfo, AudioMixer, AudioRingBuffer,
-    AudioSampleFormat, CpalAudioEngine, compute_peak_percent, resample_linear,
+    AudioBuffer, AudioCaptureEvent, AudioChannel, AudioDeviceInfo, AudioFilterConfig, AudioMixer,
+    AudioRingBuffer, AudioSampleFormat, CpalAudioEngine, compute_peak_percent, resample_linear,
 };
-pub use crate::config::AppConfig;
+pub use crate::config::{
+    AppConfig, CONFIG_SCHEMA_VERSION, ProfileManager, StudioProfile, default_config_dir,
+    default_config_path,
+};
 pub use crate::core::{
-    AppCommand, AppEvent, AudioChannelId, CaptureState, RecordingState, SceneId, SourceId,
-    StreamingState,
+    AppCommand, AppEvent, AudioChannelId, CaptureState, HotkeyAction, HotkeyBinding, HotkeyMap,
+    RecordingState, SceneId, SourceId, StreamingState,
 };
 pub use crate::encoder::{
-    AudioCodec, FfmpegRecorder, MediaClock, OutputContainer, RecordingConfig, RecordingSummary,
-    TimestampTracker, VideoCodec, default_recordings_dir, recover_incomplete_recordings,
+    AudioCodec, AudioTrackMode, AvailableEncoders, EncoderProfile, FfmpegRecorder, MediaClock,
+    OutputContainer, RecordingConfig, RecordingSummary, ReplayBuffer, TimestampTracker, VideoCodec,
+    default_recordings_dir, recover_incomplete_recordings,
 };
 pub use crate::error::{Result, RustyObsError};
-pub use crate::scenes::{Scene, SceneCollection, Source, SourceKind, SourceTransform};
+pub use crate::plugins::{PluginCapability, PluginHost, PluginManifest, RustyObsPlugin};
+pub use crate::scenes::{
+    Scene, SceneCollection, SceneTransition, Source, SourceCrop, SourceKind, SourceTransform,
+    TransitionKind, default_scenes_path,
+};
+pub use crate::streaming::{FfmpegStreamer, SecretKey, StreamConfig, StreamStats};

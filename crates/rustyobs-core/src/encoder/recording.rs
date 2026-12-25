@@ -2,11 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::encoder::OutputContainer;
+use crate::encoder::hw::EncoderProfile;
 use crate::error::{Result, RustyObsError};
 
 /// Supported video codecs for local recording.
@@ -14,6 +14,7 @@ use crate::error::{Result, RustyObsError};
 pub enum VideoCodec {
     #[default]
     H264,
+    Hevc,
 }
 
 /// Supported audio codecs for local recording.
@@ -23,6 +24,16 @@ pub enum AudioCodec {
     Aac,
 }
 
+/// Multi-track audio routing configuration (Phase 9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioTrackMode {
+    /// Single mixed stereo track (Track 1: Mic + Desktop).
+    #[default]
+    SingleMix,
+    /// Multi-track MKV output (Track 1: Mix, Track 2: Mic, Track 3: Desktop).
+    MultiTrack,
+}
+
 /// Configuration for a single recording session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordingConfig {
@@ -30,6 +41,8 @@ pub struct RecordingConfig {
     pub container: OutputContainer,
     pub video_codec: VideoCodec,
     pub audio_codec: AudioCodec,
+    pub encoder_profile: EncoderProfile,
+    pub audio_track_mode: AudioTrackMode,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -45,6 +58,8 @@ impl Default for RecordingConfig {
             container: OutputContainer::Mkv,
             video_codec: VideoCodec::H264,
             audio_codec: AudioCodec::Aac,
+            encoder_profile: EncoderProfile::AutoHardware,
+            audio_track_mode: AudioTrackMode::SingleMix,
             width: 1920,
             height: 1080,
             fps: 30,
@@ -118,8 +133,8 @@ impl RecordingSessionFiles {
             ))
         })?;
 
-        let epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let ext = container.extension();

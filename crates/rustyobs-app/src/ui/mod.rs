@@ -1,32 +1,42 @@
-//! Phase 1 & Phase 2 Studio UI for rustyOBS.
+//! Studio UI for rustyOBS (Phases 1–10).
 //!
-//! Provides the dark-themed OBS-like studio layout and live screen/window
-//! capture preview across macOS, Windows, and Linux.
+//! Provides the dark-themed OBS-like studio layout, live multi-source preview
+//! compositing, scene transitions/persistence, CPAL audio mixer + DSP filters,
+//! FFmpeg hardware-accelerated recording, RTMP streaming, replay buffer,
+//! virtual camera sink, keyboard hotkeys, and onboarding/permission guidance.
 
 mod panels;
 mod theme;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
     ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     px, rgb,
 };
-use rustyobs_core::audio::{AudioCaptureEvent, AudioDeviceInfo, CpalAudioEngine};
+use rustyobs_core::audio::{
+    AudioCaptureEvent, AudioDeviceInfo, AudioFilterConfig, CpalAudioEngine,
+};
 use rustyobs_core::capture::{
-    CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo, WindowInfo,
-    XcapCaptureBackend,
+    CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo,
+    VirtualCameraSink, VirtualCameraState, WebcamDeviceInfo, WindowInfo, XcapCaptureBackend,
+    list_webcam_devices,
 };
+use rustyobs_core::config::ProfileManager;
+use rustyobs_core::core::{HotkeyAction, HotkeyMap};
 use rustyobs_core::encoder::{
-    FfmpegRecorder, OutputContainer, RecordingConfig, default_recordings_dir,
-    recover_incomplete_recordings,
+    AvailableEncoders, FfmpegRecorder, OutputContainer, RecordingConfig, ReplayBuffer,
+    default_recordings_dir, recover_incomplete_recordings,
 };
+use rustyobs_core::plugins::PluginHost;
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
+use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
 use rustyobs_core::{
-    AppCommand, AppState, CaptureState, RecordingState, SceneId, SourceId, SourceKind,
-    SourceTransform, StreamingState, platform,
+    AppCommand, AppState, CaptureState, RecordingState, SceneId, SceneTransition, SourceCrop,
+    SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
+    default_scenes_path, platform,
 };
 use smallvec::smallvec;
 
@@ -41,6 +51,8 @@ const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 enum TransformOp {
     Move(f32, f32),
     Resize(f32),
+    CropStep(f32),
+    ResetCrop,
     ToggleAspect,
     Reset,
 }
@@ -48,22 +60,34 @@ enum TransformOp {
 /// Root GPUI view for the Studio interface.
 pub(crate) struct StudioView {
     state: AppState,
+    profiles: ProfileManager,
+    hotkeys: HotkeyMap,
+    plugins: PluginHost,
     capture_backend: XcapCaptureBackend,
     audio_engine: CpalAudioEngine,
     recorder: Option<FfmpegRecorder>,
+    streamer: Option<FfmpegStreamer>,
+    stream_config: StreamConfig,
+    replay_buffer: ReplayBuffer,
+    replay_active: bool,
+    vcam_sink: VirtualCameraSink,
+    available_encoders: AvailableEncoders,
     recording_container: OutputContainer,
     displays: Vec<DisplayInfo>,
     windows: Vec<WindowInfo>,
+    webcams: Vec<WebcamDeviceInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
     selected_mic_idx: usize,
     selected_target: Option<CaptureTarget>,
     preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
     audio_polling: bool,
+    transition_started_at: Option<Instant>,
     selected_source_id: Option<SourceId>,
     scene_counter: u32,
     source_counter: u32,
     rename_cursor: usize,
+    show_onboarding: bool,
     status_message: String,
 }
 
@@ -75,7 +99,9 @@ impl StudioView {
         let audio_engine = CpalAudioEngine::new();
         let displays = capture_backend.list_displays().unwrap_or_default();
         let windows = capture_backend.list_windows().unwrap_or_default();
+        let webcams = list_webcam_devices();
         let audio_devices = audio_engine.list_input_devices().unwrap_or_default();
+        let available_encoders = AvailableEncoders::probe();
         let selected_target = displays
             .iter()
             .find(|d| d.is_primary)
@@ -90,55 +116,67 @@ impl StudioView {
             _ => "Ready".to_owned(),
         };
 
+        let replay_seconds = state.config.replay_buffer_seconds;
+        let container = state.config.container;
+        let stream_config = StreamConfig {
+            width: state.config.canvas_width,
+            height: state.config.canvas_height,
+            fps: state.config.fps.clamp(1, 60),
+            encoder_profile: state.config.encoder,
+            stream_key: SecretKey::new(std::env::var("RUSTYOBS_STREAM_KEY").unwrap_or_default()),
+            ..StreamConfig::default()
+        };
+
         Self {
             state,
+            profiles: ProfileManager::default(),
+            hotkeys: HotkeyMap::default(),
+            plugins: PluginHost::new(),
             capture_backend,
             audio_engine,
             recorder: None,
-            recording_container: OutputContainer::Mkv,
+            streamer: None,
+            stream_config,
+            replay_buffer: ReplayBuffer::new(replay_seconds),
+            replay_active: false,
+            vcam_sink: VirtualCameraSink::default(),
+            available_encoders,
+            recording_container: container,
             displays,
             windows,
+            webcams,
             audio_devices,
             selected_mic_idx: 0,
             selected_target,
             preview_image: None,
             preview_polling: false,
             audio_polling: false,
+            transition_started_at: None,
             selected_source_id: None,
             scene_counter: 2,
             source_counter: 1,
             rename_cursor: 0,
+            show_onboarding: false,
             status_message,
         }
     }
 
     fn refresh_targets(&mut self, cx: &mut Context<Self>) {
         match self.capture_backend.list_displays() {
-            Ok(displays) => {
-                self.displays = displays;
-            }
+            Ok(displays) => self.displays = displays,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to enumerate displays");
                 self.status_message = err.to_string();
             }
         }
-        match self.capture_backend.list_windows() {
-            Ok(windows) => {
-                self.windows = windows;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to enumerate windows");
-            }
+        if let Ok(windows) = self.capture_backend.list_windows() {
+            self.windows = windows;
         }
-        match self.audio_engine.list_input_devices() {
-            Ok(devices) => {
-                self.audio_devices = devices;
-                if self.selected_mic_idx >= self.audio_devices.len() {
-                    self.selected_mic_idx = 0;
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to enumerate audio devices");
+        self.webcams = list_webcam_devices();
+        if let Ok(devices) = self.audio_engine.list_input_devices() {
+            self.audio_devices = devices;
+            if self.selected_mic_idx >= self.audio_devices.len() {
+                self.selected_mic_idx = 0;
             }
         }
 
@@ -148,12 +186,18 @@ impl StudioView {
             self.selected_target = Some(CaptureTarget::Display { display_id: d.id });
         }
         self.status_message = format!(
-            "Found {} display(s), {} window(s), {} audio input(s)",
+            "Found {} display(s), {} window(s), {} cam(s), {} audio input(s)",
             self.displays.len(),
             self.windows.len(),
+            self.webcams.len(),
             self.audio_devices.len()
         );
         cx.notify();
+    }
+
+    fn persist_workspace(&self) {
+        let _ = self.state.scenes.save_to_path(&default_scenes_path());
+        let _ = self.state.config.save_to_path(&default_config_path());
     }
 
     fn toggle_mic_capture(&mut self, cx: &mut Context<Self>) {
@@ -240,15 +284,28 @@ impl StudioView {
                     .await;
 
                 let keep_running = this.update(cx, |view, cx| {
-                    while let Some(buf) = view.audio_engine.try_recv_mic_buffer() {
-                        if let Some(ref recorder) = view.recorder {
-                            recorder.push_audio_buffer(buf);
-                        }
+                    let mic_filter = view
+                        .state
+                        .audio_mixer
+                        .channels()
+                        .get(1)
+                        .map(|c| c.filter)
+                        .unwrap_or_default();
+                    let sys_filter = view
+                        .state
+                        .audio_mixer
+                        .channels()
+                        .first()
+                        .map(|c| c.filter)
+                        .unwrap_or_default();
+
+                    while let Some(mut buf) = view.audio_engine.try_recv_mic_buffer() {
+                        mic_filter.process_in_place(&mut buf.samples);
+                        view.fan_out_audio(buf);
                     }
-                    while let Some(buf) = view.audio_engine.try_recv_system_buffer() {
-                        if let Some(ref recorder) = view.recorder {
-                            recorder.push_audio_buffer(buf);
-                        }
+                    while let Some(mut buf) = view.audio_engine.try_recv_system_buffer() {
+                        sys_filter.process_in_place(&mut buf.samples);
+                        view.fan_out_audio(buf);
                     }
 
                     while let Some(event) = view.audio_engine.try_recv_event() {
@@ -284,6 +341,18 @@ impl StudioView {
             }
         })
         .detach();
+    }
+
+    fn fan_out_audio(&mut self, buf: rustyobs_core::AudioBuffer) {
+        if let Some(ref recorder) = self.recorder {
+            recorder.push_audio_buffer(buf.clone());
+        }
+        if let Some(ref streamer) = self.streamer {
+            streamer.push_audio_buffer(buf.clone());
+        }
+        if self.replay_active {
+            self.replay_buffer.push_audio(buf);
+        }
     }
 
     fn toggle_capture(&mut self, cx: &mut Context<Self>) {
@@ -348,7 +417,7 @@ impl StudioView {
                         return false;
                     }
 
-                    let mut should_notify = false;
+                    let mut should_notify = view.transition_started_at.is_some();
 
                     while let Some(event) = view.capture_backend.try_recv_event() {
                         match event {
@@ -372,14 +441,26 @@ impl StudioView {
                         }
                     }
 
-                    if let Some(mut frame) = view.capture_backend.try_recv_frame() {
+                    if let Some(raw_frame) = view.capture_backend.try_recv_frame() {
+                        let width = raw_frame.width;
+                        let height = raw_frame.height;
+                        // Single Arc share across recorder, streamer, replay buffer, and virtual camera.
+                        let shared = raw_frame.into_shared();
                         if let Some(ref mut recorder) = view.recorder {
-                            recorder.push_video_frame(frame.clone());
+                            recorder.push_shared_video_frame(Arc::clone(&shared));
                         }
-                        frame.convert_rgba_to_bgra_in_place();
-                        if let Some(rgba) =
-                            image::RgbaImage::from_raw(frame.width, frame.height, frame.bytes)
-                        {
+                        if let Some(ref streamer) = view.streamer {
+                            streamer.push_shared_video_frame(Arc::clone(&shared));
+                        }
+                        if view.replay_active {
+                            view.replay_buffer.push_frame(Arc::clone(&shared));
+                        }
+                        if view.vcam_sink.state() == VirtualCameraState::Active {
+                            view.vcam_sink.publish_frame(Arc::clone(&shared));
+                        }
+
+                        let bgra = shared.to_bgra_bytes();
+                        if let Some(rgba) = image::RgbaImage::from_raw(width, height, bgra) {
                             let render_img =
                                 Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)]));
                             if let Some(prev) = view.preview_image.replace(render_img) {
@@ -405,9 +486,14 @@ impl StudioView {
     }
 
     fn dispatch(&mut self, command: AppCommand, label: &str, cx: &mut Context<Self>) {
-        match self.state.apply(command) {
+        let is_scene_switch = matches!(command, AppCommand::SelectScene { .. });
+        match self.state.apply_with_plugins(command, &mut self.plugins) {
             Ok(events) => {
                 self.sync_selected_source();
+                if is_scene_switch {
+                    self.transition_started_at = Some(Instant::now());
+                }
+                self.persist_workspace();
                 self.status_message = if events.is_empty() {
                     label.to_owned()
                 } else {
@@ -476,6 +562,15 @@ impl StudioView {
                 next.width += delta;
                 next.height += delta;
             }
+            TransformOp::CropStep(delta) => {
+                next.crop.left += delta;
+                next.crop.right += delta;
+                next.crop.top += delta;
+                next.crop.bottom += delta;
+            }
+            TransformOp::ResetCrop => {
+                next.crop = SourceCrop::default();
+            }
             TransformOp::ToggleAspect => {
                 next.preserve_aspect = !next.preserve_aspect;
             }
@@ -495,6 +590,263 @@ impl StudioView {
         );
     }
 
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        let cmd_or_ctrl = mods.platform || mods.control;
+        let Some(action) = self
+            .hotkeys
+            .match_key(&event.keystroke.key, cmd_or_ctrl, mods.shift)
+        else {
+            return;
+        };
+
+        match action {
+            HotkeyAction::ToggleRecording => self.toggle_recording(cx),
+            HotkeyAction::ToggleStreaming => self.toggle_streaming(cx),
+            HotkeyAction::ToggleCapture => self.toggle_capture(cx),
+            HotkeyAction::SaveReplayBuffer => self.save_replay_now(cx),
+            HotkeyAction::ToggleMuteMic => {
+                if let Some(mic) = self.state.audio_mixer.channels().get(1) {
+                    let id = mic.id.clone();
+                    let next = !mic.muted;
+                    self.dispatch(
+                        AppCommand::SetAudioMuted {
+                            channel_id: id,
+                            muted: next,
+                        },
+                        "Toggled mic mute (hotkey)",
+                        cx,
+                    );
+                }
+            }
+            HotkeyAction::NextScene => {
+                if let Some((_, idx, len)) = self.active_scene_index()
+                    && len > 1
+                {
+                    let next_id = self.state.scenes.scenes()[(idx + 1) % len].id.clone();
+                    self.dispatch(
+                        AppCommand::SelectScene { scene_id: next_id },
+                        "Switched scene (hotkey)",
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn cycle_encoder_profile(&mut self, cx: &mut Context<Self>) {
+        let next = self.state.config.encoder.next();
+        self.state.config.encoder = next;
+        self.stream_config.encoder_profile = next;
+        let (codec, hw) = self.available_encoders.resolve_codec(next, false);
+        self.persist_workspace();
+        self.status_message = format!("Encoder: {} -> {codec} (hw={hw})", next.label());
+        cx.notify();
+    }
+
+    fn cycle_profile(&mut self, cx: &mut Context<Self>) {
+        let list = self.profiles.profiles();
+        let cur_idx = list
+            .iter()
+            .position(|p| p.name == self.profiles.active_name())
+            .unwrap_or(0);
+        let next_name = list[(cur_idx + 1) % list.len()].name.clone();
+        if let Ok(cfg) = self.profiles.select_profile(&next_name) {
+            self.state.config = cfg.clone();
+            self.persist_workspace();
+            self.status_message = format!("Profile: {next_name}");
+            cx.notify();
+        }
+    }
+
+    fn toggle_replay_buffer(&mut self, cx: &mut Context<Self>) {
+        self.replay_active = !self.replay_active;
+        if !self.replay_active {
+            self.replay_buffer.clear();
+        }
+        self.status_message = if self.replay_active {
+            format!(
+                "Replay Buffer armed ({}s window)",
+                self.state.config.replay_buffer_seconds
+            )
+        } else {
+            "Replay Buffer stopped".to_owned()
+        };
+        cx.notify();
+    }
+
+    fn save_replay_now(&mut self, cx: &mut Context<Self>) {
+        let cfg = RecordingConfig {
+            container: self.recording_container,
+            encoder_profile: self.state.config.encoder,
+            fps: self.state.config.fps.clamp(1, 60),
+            ..RecordingConfig::default()
+        };
+        match self.replay_buffer.save_replay(cfg) {
+            Ok(summary) => {
+                self.status_message = format!(
+                    "Replay saved: {} ({} frames)",
+                    summary.output_path.display(),
+                    summary.frames_encoded
+                );
+            }
+            Err(err) => self.status_message = err.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn toggle_virtual_camera(&mut self, cx: &mut Context<Self>) {
+        if self.vcam_sink.state() == VirtualCameraState::Active {
+            self.vcam_sink.stop();
+            self.status_message = "Virtual Camera stopped".to_owned();
+        } else if self.vcam_sink.start().is_ok() {
+            self.status_message = format!(
+                "Virtual Camera active · {}",
+                VirtualCameraSink::platform_driver_note()
+            );
+        }
+        cx.notify();
+    }
+
+    fn toggle_streaming(&mut self, cx: &mut Context<Self>) {
+        if self.state.streaming_state == StreamingState::Live {
+            if let Some(streamer) = self.streamer.take() {
+                let stats = streamer.stats();
+                streamer.stop();
+                self.status_message = format!(
+                    "Stream stopped ({} frames sent, {} dropped)",
+                    stats.frames_sent, stats.frames_dropped
+                );
+            }
+            self.dispatch(AppCommand::StopStreaming, "Streaming stopped", cx);
+            return;
+        }
+
+        if self.state.capture_state != CaptureState::Active {
+            self.start_capture_session(cx);
+            if self.state.capture_state != CaptureState::Active {
+                return;
+            }
+        }
+
+        let metrics = self.capture_backend.metrics();
+        if metrics.last_width > 0 && metrics.last_height > 0 {
+            self.stream_config.width = metrics.last_width;
+            self.stream_config.height = metrics.last_height;
+        }
+        self.stream_config.encoder_profile = self.state.config.encoder;
+        self.stream_config.include_audio =
+            self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
+
+        match FfmpegStreamer::start(self.stream_config.clone()) {
+            Ok(streamer) => {
+                let codec = streamer.codec_used();
+                self.streamer = Some(streamer);
+                self.dispatch(
+                    AppCommand::StartStreaming,
+                    &format!("Streaming live ({codec})"),
+                    cx,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot start RTMP stream");
+                self.status_message = format!("{err} (set RUSTYOBS_STREAM_KEY env var)");
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.state.recording_state == RecordingState::Recording {
+            if let Some(recorder) = self.recorder.take() {
+                match recorder.stop() {
+                    Ok(summary) => {
+                        self.status_message = format!(
+                            "Saved {} [{} hw={}] ({} frames, {} KB)",
+                            summary.output_path.display(),
+                            summary.codec_used,
+                            summary.hardware_accelerated,
+                            summary.frames_encoded,
+                            summary.bytes_written / 1024
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "recording stop failed");
+                        self.status_message = err.to_string();
+                    }
+                }
+            }
+            self.dispatch(AppCommand::StopRecording, "Recording stopped", cx);
+            return;
+        }
+
+        if self.state.capture_state != CaptureState::Active {
+            self.start_capture_session(cx);
+            if self.state.capture_state != CaptureState::Active {
+                return;
+            }
+        }
+
+        let metrics = self.capture_backend.metrics();
+        let (width, height) = if metrics.last_width > 0 && metrics.last_height > 0 {
+            (metrics.last_width, metrics.last_height)
+        } else {
+            (
+                self.state.config.canvas_width,
+                self.state.config.canvas_height,
+            )
+        };
+
+        let include_audio =
+            self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
+        let rec_config = RecordingConfig {
+            container: self.recording_container,
+            encoder_profile: self.state.config.encoder,
+            width,
+            height,
+            fps: self.state.config.fps.clamp(1, 60),
+            include_audio,
+            ..RecordingConfig::default()
+        };
+
+        match FfmpegRecorder::start(rec_config, width, height) {
+            Ok(recorder) => {
+                let codec = recorder.codec_used();
+                let hw = recorder.is_hardware_accelerated();
+                self.recorder = Some(recorder);
+                self.dispatch(
+                    AppCommand::StartRecording,
+                    &format!("Recording ({codec}, hw={hw})"),
+                    cx,
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to start recording");
+                self.status_message = err.to_string();
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_container(&mut self, cx: &mut Context<Self>) {
+        if self.state.recording_state == RecordingState::Recording {
+            self.status_message = "Stop recording before changing container format".to_owned();
+            cx.notify();
+            return;
+        }
+        self.recording_container = match self.recording_container {
+            OutputContainer::Mkv => OutputContainer::Mp4,
+            OutputContainer::Mp4 => OutputContainer::Mkv,
+        };
+        self.state.config.container = self.recording_container;
+        self.persist_workspace();
+        self.status_message = format!(
+            "Recording container set to {}",
+            self.recording_container.extension().to_uppercase()
+        );
+        cx.notify();
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_scene_name = self
             .state
@@ -502,11 +854,10 @@ impl StudioView {
             .active_scene()
             .map_or("None", |s| s.name.as_str())
             .to_owned();
-        let canvas_label = format!(
-            "{}x{} @ {} fps",
-            self.state.config.canvas_width, self.state.config.canvas_height, self.state.config.fps
-        );
         let capture_active = self.state.capture_state == CaptureState::Active;
+        let (codec_name, hw) = self
+            .available_encoders
+            .resolve_codec(self.state.config.encoder, false);
 
         div()
             .flex()
@@ -514,7 +865,7 @@ impl StudioView {
             .justify_between()
             .w_full()
             .px(px(14.0))
-            .py(px(8.0))
+            .py(px(7.0))
             .bg(rgb(theme::BG_PANEL))
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
@@ -522,7 +873,7 @@ impl StudioView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .text_size(px(15.0))
@@ -531,7 +882,7 @@ impl StudioView {
                     )
                     .child(
                         div()
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(rgb(theme::BG_ELEVATED))
@@ -541,31 +892,53 @@ impl StudioView {
                     )
                     .child(
                         div()
-                            .px(px(8.0))
+                            .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(rgb(theme::ACCENT_BLUE_SOFT))
                             .text_size(px(11.0))
                             .text_color(rgb(theme::TEXT_PRIMARY))
                             .child(format!("Scene: {active_scene_name}")),
-                    ),
+                    )
+                    .child(action_button(
+                        "toolbar-profile",
+                        &format!("Profile: {}", self.profiles.active_name()),
+                        theme::BG_ELEVATED,
+                        |this, cx| this.cycle_profile(cx),
+                        cx,
+                    )),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(canvas_label),
-                    )
+                    .gap(px(6.0))
+                    .child(action_button(
+                        "toolbar-encoder",
+                        &format!("Enc: {codec_name} (hw={hw})"),
+                        theme::BG_ELEVATED,
+                        |this, cx| this.cycle_encoder_profile(cx),
+                        cx,
+                    ))
                     .child(action_button(
                         "toolbar-refresh",
-                        "Refresh Devices",
+                        "Refresh",
                         theme::BG_ELEVATED,
                         |this, cx| this.refresh_targets(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "toolbar-help",
+                        if self.show_onboarding {
+                            "Close Help"
+                        } else {
+                            "Help"
+                        },
+                        theme::BG_ELEVATED,
+                        |this, cx| {
+                            this.show_onboarding = !this.show_onboarding;
+                            cx.notify();
+                        },
                         cx,
                     ))
                     .child(action_button(
@@ -619,7 +992,7 @@ impl StudioView {
         for (idx, w) in self.windows.iter().take(4).enumerate() {
             let target = CaptureTarget::Window { window_id: w.id };
             let is_selected = self.selected_target.as_ref() == Some(&target);
-            let short_title: String = w.title.chars().take(22).collect();
+            let short_title: String = w.title.chars().take(20).collect();
             let label = format!("Win: {short_title}");
             chips.push(
                 action_button(
@@ -650,7 +1023,7 @@ impl StudioView {
             .flex_wrap()
             .w_full()
             .px(px(14.0))
-            .py(px(6.0))
+            .py(px(5.0))
             .gap(px(6.0))
             .bg(rgb(theme::BG_APP))
             .border_b_1()
@@ -659,9 +1032,28 @@ impl StudioView {
                 div()
                     .text_size(px(11.0))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Capture Target:"),
+                    .child("Target:"),
             )
             .children(chips)
+    }
+
+    fn render_onboarding_banner(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(14.0))
+            .py(px(8.0))
+            .gap(px(4.0))
+            .bg(rgb(theme::ACCENT_BLUE_SOFT))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_ACTIVE))
+            .text_size(px(11.0))
+            .child(format!("Permissions: {}", platform::screen_permission_guidance()))
+            .child(format!(
+                "Hotkeys: Cmd/Ctrl+R Record · Cmd/Ctrl+Shift+S Stream · Cmd/Ctrl+K Capture · Cmd/Ctrl+B Save Replay · Cmd/Ctrl+M Mute Mic · Webcams detected: {}",
+                self.webcams.len()
+            ))
     }
 
     fn render_preview_canvas(&self, window: &Window) -> impl IntoElement {
@@ -672,7 +1064,7 @@ impl StudioView {
 
         let viewport = window.viewport_size();
         let avail_w = (f32::from(viewport.width) - 48.0).max(320.0);
-        let avail_h = (f32::from(viewport.height) - 390.0).max(180.0);
+        let avail_h = (f32::from(viewport.height) - 410.0).max(170.0);
         let stage_rect = fit_aspect_ratio(
             self.state.config.canvas_width as f32,
             self.state.config.canvas_height as f32,
@@ -682,8 +1074,24 @@ impl StudioView {
             avail_h,
         );
 
+        let transition = self.state.scenes.transition;
+        let progress = match self.transition_started_at {
+            Some(started) if transition.duration_ms > 0 => {
+                (started.elapsed().as_millis() as f32 / transition.duration_ms as f32).min(1.0)
+            }
+            _ => 1.0,
+        };
+
         let layers = active_scene
-            .map(|scene| PreviewRenderer::compose_scene(scene, stage_rect.width, stage_rect.height))
+            .map(|scene| {
+                PreviewRenderer::compose_transition(
+                    scene,
+                    stage_rect.width,
+                    stage_rect.height,
+                    transition.kind,
+                    progress,
+                )
+            })
             .unwrap_or_default();
 
         let metrics = self.capture_backend.metrics();
@@ -702,7 +1110,11 @@ impl StudioView {
                     "CAPTURE ACTIVE · WAITING FOR FIRST FRAME".to_owned()
                 }
             }
-            CaptureState::Idle => format!("PREVIEW IDLE · {} layer(s)", layers.len()),
+            CaptureState::Idle => format!(
+                "PREVIEW IDLE · {} layer(s) · {}",
+                layers.len(),
+                transition.kind.label()
+            ),
             CaptureState::Starting => "STARTING CAPTURE".to_owned(),
             CaptureState::Stopping => "STOPPING CAPTURE".to_owned(),
         };
@@ -745,6 +1157,7 @@ impl StudioView {
                     .top(px(layer.bounds.y))
                     .w(px(layer.bounds.width))
                     .h(px(layer.bounds.height))
+                    .opacity(layer.opacity)
                     .border_1()
                     .border_color(rgb(border_color))
                     .overflow_hidden();
@@ -770,6 +1183,16 @@ impl StudioView {
                                 .child(format!("{} (Idle)", layer.name));
                         }
                     }
+                    SourceKind::Webcam { device_id } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_ELEVATED))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(format!("Webcam: {} ({})", layer.name, device_id));
+                    }
                     SourceKind::ColorOverlay { color_hex } => {
                         layer_box = layer_box
                             .flex()
@@ -793,8 +1216,8 @@ impl StudioView {
             .flex_col()
             .w_full()
             .px(px(12.0))
-            .py(px(8.0))
-            .gap(px(6.0))
+            .py(px(6.0))
+            .gap(px(5.0))
             .bg(rgb(theme::BG_PREVIEW_STAGE))
             .justify_center()
             .items_center()
@@ -826,10 +1249,11 @@ impl StudioView {
 
     fn render_scenes_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_id = self.state.scenes.active_scene_id().cloned();
+        let transition_label = self.state.scenes.transition.kind.label();
 
         let header_actions = div()
             .flex()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .child(action_button(
                 "scene-add",
                 "+",
@@ -838,6 +1262,21 @@ impl StudioView {
                     let name = format!("Scene {}", this.scene_counter);
                     this.scene_counter += 1;
                     this.dispatch(AppCommand::CreateScene { name }, "Created scene", cx);
+                },
+                cx,
+            ))
+            .child(action_button(
+                "scene-dup",
+                "Dup",
+                theme::BG_PANEL,
+                |this, cx| {
+                    if let Some((id, _, _)) = this.active_scene_index() {
+                        this.dispatch(
+                            AppCommand::DuplicateScene { scene_id: id },
+                            "Duplicated scene",
+                            cx,
+                        );
+                    }
                 },
                 cx,
             ))
@@ -898,7 +1337,7 @@ impl StudioView {
             ))
             .child(action_button(
                 "scene-rename",
-                "Rename",
+                "Ren",
                 theme::BG_PANEL,
                 |this, cx| {
                     if let Some((id, _, _)) = this.active_scene_index() {
@@ -913,6 +1352,23 @@ impl StudioView {
                             cx,
                         );
                     }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "scene-transition",
+                transition_label,
+                theme::BG_PANEL,
+                |this, cx| {
+                    let next = SceneTransition {
+                        kind: this.state.scenes.transition.kind.next(),
+                        duration_ms: 250,
+                    };
+                    this.dispatch(
+                        AppCommand::SetTransition { transition: next },
+                        "Updated transition",
+                        cx,
+                    );
                 },
                 cx,
             ))
@@ -986,10 +1442,10 @@ impl StudioView {
     fn render_sources_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let header_actions = div()
             .flex()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .child(action_button(
                 "source-add",
-                "+ Cap",
+                "+Cap",
                 theme::BG_PANEL,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
@@ -1006,7 +1462,7 @@ impl StudioView {
             ))
             .child(action_button(
                 "source-add-overlay",
-                "+ Layer",
+                "+Layer",
                 theme::BG_PANEL,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
@@ -1025,9 +1481,42 @@ impl StudioView {
                                     width: 0.35,
                                     height: 0.25,
                                     preserve_aspect: false,
+                                    crop: SourceCrop::default(),
                                 },
                             },
                             "Added overlay layer",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-add-cam",
+                "+Cam",
+                theme::BG_PANEL,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let cam = this.webcams.first();
+                        let name = cam
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| "Webcam".to_owned());
+                        let device_id = cam.map(|c| c.id.clone()).unwrap_or_else(|| "0".to_owned());
+                        this.dispatch(
+                            AppCommand::AddOverlaySource {
+                                scene_id,
+                                name,
+                                kind: SourceKind::Webcam { device_id },
+                                transform: SourceTransform {
+                                    x: 0.70,
+                                    y: 0.68,
+                                    width: 0.26,
+                                    height: 0.26,
+                                    preserve_aspect: true,
+                                    crop: SourceCrop::default(),
+                                },
+                            },
+                            "Added webcam source",
                             cx,
                         );
                     }
@@ -1105,7 +1594,7 @@ impl StudioView {
                     .items_center()
                     .text_size(px(12.0))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("Click + to add a source")
+                    .child("Click +Cap, +Layer, or +Cam")
             } else {
                 let scene_id = scene.id.clone();
                 let selected_id = self.selected_source_id.clone();
@@ -1194,9 +1683,9 @@ impl StudioView {
             .flex()
             .items_center()
             .flex_wrap()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .px(px(6.0))
-            .py(px(5.0))
+            .py(px(4.0))
             .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .bg(rgb(theme::BG_ELEVATED))
@@ -1230,28 +1719,42 @@ impl StudioView {
             ))
             .child(action_button(
                 "xf-shrink",
-                "-Size",
+                "-Sz",
                 theme::BG_PANEL,
                 |this, cx| this.apply_transform_op(TransformOp::Resize(-0.1), cx),
                 cx,
             ))
             .child(action_button(
                 "xf-grow",
-                "+Size",
+                "+Sz",
                 theme::BG_PANEL,
                 |this, cx| this.apply_transform_op(TransformOp::Resize(0.1), cx),
                 cx,
             ))
             .child(action_button(
+                "xf-crop",
+                "Crop+",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::CropStep(0.05), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-uncrop",
+                "Uncrop",
+                theme::BG_PANEL,
+                |this, cx| this.apply_transform_op(TransformOp::ResetCrop, cx),
+                cx,
+            ))
+            .child(action_button(
                 "xf-aspect",
-                "Aspect",
+                "Asp",
                 theme::BG_PANEL,
                 |this, cx| this.apply_transform_op(TransformOp::ToggleAspect, cx),
                 cx,
             ))
             .child(action_button(
                 "xf-reset",
-                "Reset",
+                "Rst",
                 theme::BG_PANEL,
                 |this, cx| this.apply_transform_op(TransformOp::Reset, cx),
                 cx,
@@ -1270,12 +1773,12 @@ impl StudioView {
             .get(self.selected_mic_idx)
             .map_or("No Mic", |d| d.name.as_str())
             .chars()
-            .take(12)
+            .take(10)
             .collect::<String>();
 
         let header_actions = div()
             .flex()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .child(action_button(
                 "audio-dev-cycle",
                 &mic_label,
@@ -1285,7 +1788,7 @@ impl StudioView {
             ))
             .child(action_button(
                 "audio-mic-toggle",
-                if mic_active { "Mic: ON" } else { "Mic: OFF" },
+                if mic_active { "Mic:ON" } else { "Mic:OFF" },
                 if mic_active {
                     theme::STATUS_LIVE
                 } else {
@@ -1296,7 +1799,7 @@ impl StudioView {
             ))
             .child(action_button(
                 "audio-sys-toggle",
-                if sys_active { "Sys: ON" } else { "Sys: OFF" },
+                if sys_active { "Sys:ON" } else { "Sys:OFF" },
                 if sys_active {
                     theme::STATUS_LIVE
                 } else {
@@ -1320,8 +1823,13 @@ impl StudioView {
                 let dec_id = ch.id.clone();
                 let inc_id = ch.id.clone();
                 let mute_id = ch.id.clone();
+                let filter_id = ch.id.clone();
                 let current_vol = ch.volume_percent;
                 let next_muted = !ch.muted;
+                let next_filter = AudioFilterConfig {
+                    enabled: !ch.filter.enabled,
+                    ..ch.filter
+                };
 
                 let raw_peak = if ch.id.as_str() == "audio-mic" {
                     mic_raw
@@ -1345,7 +1853,7 @@ impl StudioView {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .p(px(7.0))
+                    .p(px(6.0))
                     .rounded(px(4.0))
                     .bg(rgb(theme::BG_ELEVATED))
                     .child(
@@ -1380,7 +1888,7 @@ impl StudioView {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(f32::from(meter_percent) * 2.0))
+                                    .w(px(f32::from(meter_percent) * 1.8))
                                     .bg(rgb(meter_color)),
                             ),
                     )
@@ -1391,7 +1899,7 @@ impl StudioView {
                             .rounded(px(2.0))
                             .bg(rgb(theme::BG_PREVIEW_STAGE))
                             .overflow_hidden()
-                            .child(div().h_full().w(px(f32::from(ch.volume_percent) * 2.0)).bg(
+                            .child(div().h_full().w(px(f32::from(ch.volume_percent) * 1.8)).bg(
                                 rgb(if ch.muted {
                                     theme::TEXT_MUTED
                                 } else {
@@ -1403,7 +1911,7 @@ impl StudioView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(3.0))
                             .child(action_button(
                                 ("audio-dec", idx),
                                 "-10%",
@@ -1455,6 +1963,26 @@ impl StudioView {
                                     );
                                 },
                                 cx,
+                            ))
+                            .child(action_button(
+                                ("audio-dsp", idx),
+                                if ch.filter.enabled { "DSP:ON" } else { "DSP" },
+                                if ch.filter.enabled {
+                                    theme::ACCENT_BLUE_SOFT
+                                } else {
+                                    theme::BG_PANEL
+                                },
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: filter_id.clone(),
+                                            filter: next_filter,
+                                        },
+                                        "Toggled audio filter",
+                                        cx,
+                                    );
+                                },
+                                cx,
                             )),
                     )
             });
@@ -1465,117 +1993,55 @@ impl StudioView {
                 .flex_col()
                 .flex_1()
                 .p(px(6.0))
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .children(channels),
         )
-    }
-
-    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        if self.state.recording_state == RecordingState::Recording {
-            if let Some(recorder) = self.recorder.take() {
-                match recorder.stop() {
-                    Ok(summary) => {
-                        self.status_message = format!(
-                            "Saved {} ({} frames, {} KB)",
-                            summary.output_path.display(),
-                            summary.frames_encoded,
-                            summary.bytes_written / 1024
-                        );
-                    }
-                    Err(err) => {
-                        tracing::error!(error = %err, "recording stop failed");
-                        self.status_message = err.to_string();
-                    }
-                }
-            }
-            self.dispatch(AppCommand::StopRecording, "Recording stopped", cx);
-            return;
-        }
-
-        // Ensure capture is active so live video frames flow into the recorder.
-        if self.state.capture_state != CaptureState::Active {
-            self.start_capture_session(cx);
-            if self.state.capture_state != CaptureState::Active {
-                return;
-            }
-        }
-
-        let metrics = self.capture_backend.metrics();
-        let (width, height) = if metrics.last_width > 0 && metrics.last_height > 0 {
-            (metrics.last_width, metrics.last_height)
-        } else {
-            (
-                self.state.config.canvas_width,
-                self.state.config.canvas_height,
-            )
-        };
-
-        let include_audio =
-            self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
-        let rec_config = RecordingConfig {
-            container: self.recording_container,
-            width,
-            height,
-            fps: self.state.config.fps.clamp(1, 60),
-            include_audio,
-            ..RecordingConfig::default()
-        };
-
-        match FfmpegRecorder::start(rec_config, width, height) {
-            Ok(recorder) => {
-                self.recorder = Some(recorder);
-                self.dispatch(AppCommand::StartRecording, "Recording started", cx);
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "failed to start recording");
-                self.status_message = err.to_string();
-                cx.notify();
-            }
-        }
-    }
-
-    fn toggle_container(&mut self, cx: &mut Context<Self>) {
-        if self.state.recording_state == RecordingState::Recording {
-            self.status_message = "Stop recording before changing container format".to_owned();
-            cx.notify();
-            return;
-        }
-        self.recording_container = match self.recording_container {
-            OutputContainer::Mkv => OutputContainer::Mp4,
-            OutputContainer::Mp4 => OutputContainer::Mkv,
-        };
-        self.status_message = format!(
-            "Recording container set to {}",
-            self.recording_container.extension().to_uppercase()
-        );
-        cx.notify();
     }
 
     fn render_controls_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_recording = self.state.recording_state == RecordingState::Recording;
         let is_streaming = self.state.streaming_state == StreamingState::Live;
-        let is_capturing = self.state.capture_state == CaptureState::Active;
+        let vcam_active = self.vcam_sink.state() == VirtualCameraState::Active;
         let container_label = match self.recording_container {
-            OutputContainer::Mkv => "Format: MKV",
-            OutputContainer::Mp4 => "Format: MP4",
+            OutputContainer::Mkv => "MKV",
+            OutputContainer::Mp4 => "MP4",
         };
 
-        let header_actions = action_button(
-            "ctrl-format",
-            container_label,
-            theme::BG_PANEL,
-            |this, cx| this.toggle_container(cx),
-            cx,
-        )
-        .into_any_element();
+        let header_actions = div()
+            .flex()
+            .gap(px(3.0))
+            .child(action_button(
+                "ctrl-format",
+                container_label,
+                theme::BG_PANEL,
+                |this, cx| this.toggle_container(cx),
+                cx,
+            ))
+            .child(action_button(
+                "ctrl-bitrate",
+                &format!("{}k", self.stream_config.bitrate_kbps),
+                theme::BG_PANEL,
+                |this, cx| {
+                    this.stream_config.bitrate_kbps = if this.stream_config.bitrate_kbps >= 9_000 {
+                        2_500
+                    } else {
+                        this.stream_config.bitrate_kbps + 1_500
+                    };
+                    this.status_message =
+                        format!("Stream bitrate: {} kbps", this.stream_config.bitrate_kbps);
+                    cx.notify();
+                },
+                cx,
+            ))
+            .into_any_element();
 
         panel_shell("Controls", Some(header_actions)).child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .p(px(8.0))
-                .gap(px(8.0))
+                .p(px(6.0))
+                .gap(px(5.0))
                 .child(control_button(
                     "ctrl-record",
                     if is_recording {
@@ -1597,28 +2063,47 @@ impl StudioView {
                     },
                     is_streaming,
                     theme::STATUS_LIVE,
-                    |this, cx| {
-                        let cmd = if this.state.streaming_state == StreamingState::Live {
-                            AppCommand::StopStreaming
-                        } else {
-                            AppCommand::StartStreaming
-                        };
-                        this.dispatch(cmd, "Toggled streaming", cx);
-                    },
+                    |this, cx| this.toggle_streaming(cx),
                     cx,
                 ))
-                .child(control_button(
-                    "ctrl-capture",
-                    if is_capturing {
-                        "Stop Capture"
-                    } else {
-                        "Start Capture"
-                    },
-                    is_capturing,
-                    theme::STATUS_WARNING,
-                    |this, cx| this.toggle_capture(cx),
-                    cx,
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(action_button(
+                            "ctrl-replay-arm",
+                            if self.replay_active {
+                                "Replay: ON"
+                            } else {
+                                "Replay: OFF"
+                            },
+                            if self.replay_active {
+                                theme::ACCENT_BLUE_SOFT
+                            } else {
+                                theme::BG_ELEVATED
+                            },
+                            |this, cx| this.toggle_replay_buffer(cx),
+                            cx,
+                        ))
+                        .child(action_button(
+                            "ctrl-replay-save",
+                            "Save Replay",
+                            theme::BG_ELEVATED,
+                            |this, cx| this.save_replay_now(cx),
+                            cx,
+                        ))
+                        .child(action_button(
+                            "ctrl-vcam",
+                            if vcam_active { "VCam: ON" } else { "VCam" },
+                            if vcam_active {
+                                theme::STATUS_LIVE
+                            } else {
+                                theme::BG_ELEVATED
+                            },
+                            |this, cx| this.toggle_virtual_camera(cx),
+                            cx,
+                        )),
+                ),
         )
     }
 
@@ -1628,10 +2113,18 @@ impl StudioView {
             RecordingState::Stopped => "REC: OFF",
             RecordingState::Starting | RecordingState::Stopping => "REC: ...",
         };
-        let live_label = match self.state.streaming_state {
-            StreamingState::Live => "LIVE: ON",
-            StreamingState::Offline => "LIVE: OFF",
-            StreamingState::Connecting | StreamingState::Stopping => "LIVE: ...",
+        let live_label = if let Some(ref streamer) = self.streamer {
+            let stats = streamer.stats();
+            format!(
+                "LIVE: {} ({}s · {} sent · {} drop · {} reconn)",
+                if stats.connected { "ON" } else { "RECONN" },
+                stats.uptime_ms / 1000,
+                stats.frames_sent,
+                stats.frames_dropped,
+                stats.reconnects
+            )
+        } else {
+            "LIVE: OFF".to_owned()
         };
 
         div()
@@ -1689,20 +2182,29 @@ impl StudioView {
 
 impl gpui::Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let mut root = div()
+            .id("studio-root")
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(theme::BG_APP))
             .text_color(rgb(theme::TEXT_PRIMARY))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                this.handle_key_down(event, cx);
+            }))
             .child(self.render_toolbar(cx))
-            .child(self.render_target_bar(cx))
-            .child(self.render_preview_canvas(window))
+            .child(self.render_target_bar(cx));
+
+        if self.show_onboarding {
+            root = root.child(self.render_onboarding_banner());
+        }
+
+        root.child(self.render_preview_canvas(window))
             .child(
                 div()
                     .flex()
                     .w_full()
-                    .h(px(230.0))
+                    .h(px(235.0))
                     .px(px(10.0))
                     .pb(px(10.0))
                     .gap(px(8.0))
@@ -1720,7 +2222,7 @@ impl gpui::Render for StudioView {
 /// Logs any window creation failure and quits the application cleanly instead of
 /// silently dropping the error.
 pub(crate) fn open_main_window(cx: &mut App, state: AppState) {
-    let bounds = gpui::Bounds::centered(None, gpui::size(px(1180.0), px(760.0)), cx);
+    let bounds = gpui::Bounds::centered(None, gpui::size(px(1220.0), px(790.0)), cx);
 
     let task = cx.open_window(
         gpui::WindowOptions {

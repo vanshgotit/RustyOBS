@@ -1,4 +1,6 @@
-//! Video frame metadata, pixel buffers, and capture metrics.
+//! Video frame metadata, shared zero-copy pixel buffers, filters, and performance metrics.
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +37,8 @@ impl VideoFrame {
     }
 }
 
-/// Owned video frame delivered from the capture pipeline.
+/// Immutable, reference-counted video frame so capture, preview, recording,
+/// streaming, and replay can share pixel memory without full-frame clones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedFrame {
     pub width: u32,
@@ -76,10 +79,84 @@ impl CapturedFrame {
         if self.format != PixelFormat::Rgba8 {
             return;
         }
-        for pixel in self.bytes.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-        }
+        rgba_to_bgra_slice(&mut self.bytes);
         self.format = PixelFormat::Bgra8;
+    }
+
+    /// Wraps this frame in an [`Arc`] for zero-copy fan-out across consumers.
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    /// Produces a BGRA-swizzled copy from an immutable RGBA shared frame when needed by GPUI.
+    #[must_use]
+    pub fn to_bgra_bytes(&self) -> Vec<u8> {
+        let mut out = self.bytes.clone();
+        if self.format == PixelFormat::Rgba8 {
+            rgba_to_bgra_slice(&mut out);
+        }
+        out
+    }
+}
+
+/// Fast 4-pixel unrolled RGBA <-> BGRA channel swap for SIMD auto-vectorization.
+#[inline]
+pub fn rgba_to_bgra_slice(bytes: &mut [u8]) {
+    let mut chunks = bytes.chunks_exact_mut(16);
+    for block in &mut chunks {
+        block.swap(0, 2);
+        block.swap(4, 6);
+        block.swap(8, 10);
+        block.swap(12, 14);
+    }
+    for pixel in chunks.into_remainder().chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+}
+
+/// Real-time video color and opacity filter settings (Phase 9).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VideoFilterConfig {
+    pub enabled: bool,
+    /// Brightness offset in `-0.5..=0.5`.
+    pub brightness: f32,
+    /// Contrast multiplier in `0.5..=2.0`.
+    pub contrast: f32,
+    /// Layer opacity in `0.1..=1.0`.
+    pub opacity: f32,
+}
+
+impl Default for VideoFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            brightness: 0.0,
+            contrast: 1.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl VideoFilterConfig {
+    /// Applies brightness/contrast adjustments in-place on an `Rgba8` or `Bgra8` buffer.
+    pub fn apply_in_place(&self, bytes: &mut [u8]) {
+        if !self.enabled {
+            return;
+        }
+        let b_offset = self.brightness.clamp(-0.5, 0.5) * 255.0;
+        let contrast = self.contrast.clamp(0.5, 2.0);
+        let alpha_scale = self.opacity.clamp(0.1, 1.0);
+
+        for px in bytes.chunks_exact_mut(4) {
+            for ch in &mut px[0..3] {
+                let centered = (f32::from(*ch) - 128.0) * contrast + 128.0 + b_offset;
+                *ch = centered.clamp(0.0, 255.0) as u8;
+            }
+            if alpha_scale < 0.999 {
+                px[3] = (f32::from(px[3]) * alpha_scale).clamp(0.0, 255.0) as u8;
+            }
+        }
     }
 }
 
@@ -91,4 +168,14 @@ pub struct CaptureMetrics {
     pub resolution_changes: u64,
     pub last_width: u32,
     pub last_height: u32,
+}
+
+/// Runtime performance telemetry tracked for Phase 8 benchmarking & status reporting.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PerformanceStats {
+    pub init_time_us: u64,
+    pub capture_fps: f32,
+    pub preview_render_us: u64,
+    pub encoder_name: &'static str,
+    pub hardware_accelerated: bool,
 }

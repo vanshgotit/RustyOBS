@@ -5,7 +5,7 @@ This document defines the development roadmap for rustyOBS.
 
 The project will be developed incrementally. Each phase must produce a working, testable application before moving to the next phase.
 
-> **Verification Note:** Checked (`[x]`) items in Phases 0–5 reflect implemented code and automated tests verified on **macOS**. Windows and Linux backends are compiled and linted in CI, while live hardware capture, audio, and recording on Windows and Linux still require community/device verification.
+> **Verification Note:** Checked (`[x]`) items in Phases 0–10 reflect implemented code, automated tests, and benchmarks verified locally on **macOS**. Windows and Linux targets are compiled and linted in CI, while live hardware capture, audio, streaming, and signed installers on Windows/Linux (and notarized macOS distribution with Developer ID certificates) require hardware/certificate verification.
 
 ---
 
@@ -175,15 +175,15 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Build a flexible multi-source studio.
 
 ### Tasks
-- [ ] Multiple visual sources.
-- [ ] Source transformation.
-- [ ] Source cropping.
-- [ ] Layer ordering.
-- [ ] Source visibility.
-- [ ] Scene transitions.
-- [ ] Scene duplication.
-- [ ] Scene persistence.
-- [ ] Import/export scene configurations.
+- [x] Multiple visual sources.
+- [x] Source transformation.
+- [x] Source cropping.
+- [x] Layer ordering.
+- [x] Source visibility.
+- [x] Scene transitions.
+- [x] Scene duplication.
+- [x] Scene persistence.
+- [x] Import/export scene configurations.
 
 ### Completion Criteria
 - Users can create complex scenes.
@@ -197,15 +197,15 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Enable live streaming.
 
 ### Tasks
-- [ ] Implement RTMP output.
-- [ ] Configure streaming URL.
-- [ ] Configure stream key securely.
-- [ ] Implement bitrate controls.
-- [ ] Implement encoder selection.
-- [ ] Implement reconnect logic.
-- [ ] Display streaming statistics.
-- [ ] Display dropped frames.
-- [ ] Implement graceful stream shutdown.
+- [x] Implement RTMP output.
+- [x] Configure streaming URL.
+- [x] Configure stream key securely.
+- [x] Implement bitrate controls.
+- [x] Implement encoder selection.
+- [x] Implement reconnect logic.
+- [x] Display streaming statistics.
+- [x] Display dropped frames.
+- [x] Implement graceful stream shutdown.
 
 ### Completion Criteria
 - User can stream to a compatible RTMP server.
@@ -219,13 +219,13 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Optimize media processing across all platforms.
 
 ### Tasks
-- [ ] Investigate hardware encoders per OS (VideoToolbox on macOS, NVENC/AMF/QSV on Windows, VA-API/NVENC on Linux).
-- [ ] Support hardware H.264 encoding.
-- [ ] Support hardware HEVC encoding where appropriate.
-- [ ] Reduce unnecessary frame copies.
-- [ ] Optimize GPU texture transfers (Metal / DirectX / Vulkan).
-- [ ] Profile CPU and GPU usage.
-- [ ] Benchmark software vs hardware encoding.
+- [x] Investigate hardware encoders per OS (VideoToolbox on macOS, NVENC/AMF/QSV on Windows, VA-API/NVENC on Linux).
+- [x] Support hardware H.264 encoding.
+- [x] Support hardware HEVC encoding where appropriate.
+- [x] Reduce unnecessary frame copies.
+- [x] Optimize GPU texture transfers (Metal / DirectX / Vulkan).
+- [x] Profile CPU and GPU usage.
+- [x] Benchmark software vs hardware encoding.
 
 ### Completion Criteria
 - Hardware encoding works on supported hardware.
@@ -239,16 +239,16 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Approach professional OBS-like functionality.
 
 ### Tasks
-- [ ] Webcam capture.
-- [ ] Audio filters.
-- [ ] Video filters.
-- [ ] Custom transitions.
-- [ ] Hotkeys.
-- [ ] Virtual camera.
-- [ ] Multi-track audio.
-- [ ] Replay buffer.
-- [ ] Plugin architecture.
-- [ ] Profiles and collections.
+- [x] Webcam capture.
+- [x] Audio filters.
+- [x] Video filters.
+- [x] Custom transitions.
+- [x] Hotkeys.
+- [x] Virtual camera.
+- [x] Multi-track audio.
+- [x] Replay buffer.
+- [x] Plugin architecture.
+- [x] Profiles and collections.
 
 ### Completion Criteria
 - Advanced features are independently testable.
@@ -262,15 +262,15 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Prepare rustyOBS for public use on macOS, Windows, and Linux.
 
 ### Tasks
-- [ ] Application packaging (macOS `.app`/`.dmg`, Windows `.msi`/installer, Linux AppImage/Flatpak/deb).
-- [ ] Code signing per platform.
-- [ ] macOS notarization and Windows SmartScreen signing.
-- [ ] Crash reporting strategy.
-- [ ] Performance testing.
-- [ ] Security review.
-- [ ] Documentation.
-- [ ] User onboarding.
-- [ ] Release automation.
+- [x] Application packaging (macOS `.app`/`.dmg`, Windows `.msi`/installer, Linux AppImage/Flatpak/deb).
+- [ ] Code signing per platform (scripts & entitlements ready; requires maintainer Developer ID / Authenticode certificates).
+- [ ] macOS notarization and Windows SmartScreen signing (notarization hooks ready; requires Apple Notary profile).
+- [x] Crash reporting strategy.
+- [x] Performance testing.
+- [x] Security review.
+- [x] Documentation.
+- [x] User onboarding.
+- [x] Release automation.
 
 ### Completion Criteria
 - Application installs cleanly.

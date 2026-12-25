@@ -1,18 +1,28 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use rustyobs_core::audio::{
-    AudioBuffer, AudioRingBuffer, CpalAudioEngine, compute_peak_percent, resample_linear,
+    AudioBuffer, AudioFilterConfig, AudioRingBuffer, CpalAudioEngine, compute_peak_percent,
+    resample_linear,
 };
-use rustyobs_core::capture::{CaptureConfig, CaptureManager, CaptureTarget, XcapCaptureBackend};
+use rustyobs_core::capture::{
+    CaptureConfig, CaptureManager, CaptureTarget, VirtualCameraSink, VirtualCameraState,
+    XcapCaptureBackend, parse_avfoundation_video_devices, parse_dshow_video_devices,
+};
+use rustyobs_core::config::ProfileManager;
+use rustyobs_core::core::{HotkeyAction, HotkeyMap};
 use rustyobs_core::encoder::{
-    FfmpegRecorder, MediaClock, OutputContainer, RecordingConfig, RecordingSessionFiles,
-    TimestampTracker, find_ffmpeg_binary, recover_incomplete_recordings,
+    AvailableEncoders, EncoderProfile, FfmpegRecorder, MediaClock, OutputContainer,
+    RecordingConfig, RecordingSessionFiles, ReplayBuffer, TimestampTracker, find_ffmpeg_binary,
+    recover_incomplete_recordings,
 };
+use rustyobs_core::plugins::{PluginCapability, PluginHost, PluginManifest, RustyObsPlugin};
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
-use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFrame};
+use rustyobs_core::streaming::{SecretKey, StreamConfig};
+use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFilterConfig, VideoFrame};
 use rustyobs_core::{
     AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, CaptureState, RecordingState,
-    RustyObsError, SceneId, SourceId, SourceKind, SourceTransform, StreamingState,
+    RustyObsError, SceneCollection, SceneId, SceneTransition, SourceCrop, SourceId, SourceKind,
+    SourceTransform, StreamingState, TransitionKind,
 };
 
 #[test]
@@ -407,6 +417,7 @@ fn preview_renderer_aspect_fit_and_multi_source_compositing() {
                 width: 0.4,
                 height: 0.15,
                 preserve_aspect: false,
+                crop: SourceCrop::default(),
             },
         })
         .unwrap();
@@ -426,6 +437,7 @@ fn preview_renderer_aspect_fit_and_multi_source_compositing() {
                 width: 0.4,
                 height: 0.3,
                 preserve_aspect: true,
+                crop: SourceCrop::default(),
             },
         })
         .unwrap();
@@ -560,4 +572,228 @@ fn media_clock_av_sync_and_recording_recovery() {
     }
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn phase_6_crop_duplication_transitions_and_persistence() {
+    let mut state = AppState::default();
+    let initial_id = state.scenes.active_scene_id().unwrap().clone();
+
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: initial_id.clone(),
+            name: "Cropped Box".to_owned(),
+            kind: SourceKind::ColorOverlay {
+                color_hex: 0x0f766e,
+            },
+            transform: SourceTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                preserve_aspect: true,
+                crop: SourceCrop {
+                    left: 0.1,
+                    top: 0.2,
+                    right: 0.1,
+                    bottom: 0.2,
+                },
+            },
+        })
+        .unwrap();
+
+    let scene = state.scenes.active_scene().unwrap();
+    let layers =
+        PreviewRenderer::compose_transition(scene, 1000.0, 500.0, TransitionKind::Fade, 0.5);
+    assert_eq!(layers.len(), 1);
+    assert!((layers[0].bounds.x - 100.0).abs() < 0.1);
+    assert!((layers[0].bounds.y - 100.0).abs() < 0.1);
+    assert!((layers[0].bounds.width - 800.0).abs() < 0.1);
+    assert!((layers[0].bounds.height - 300.0).abs() < 0.1);
+    assert!((layers[0].opacity - 0.5).abs() < 1e-6);
+
+    // Duplicate scene & set transition.
+    let dup_events = state
+        .apply(AppCommand::DuplicateScene {
+            scene_id: initial_id,
+        })
+        .unwrap();
+    assert!(matches!(dup_events[0], AppEvent::SceneCreated { .. }));
+    assert_eq!(state.scenes.len(), 2);
+
+    state
+        .apply(AppCommand::SetTransition {
+            transition: SceneTransition {
+                kind: TransitionKind::SlideLeft,
+                duration_ms: 300,
+            },
+        })
+        .unwrap();
+
+    // Persistence round-trip.
+    let toml_str = state.scenes.to_toml_string().unwrap();
+    let loaded = SceneCollection::from_toml_str(&toml_str).unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded.transition.kind, TransitionKind::SlideLeft);
+}
+
+#[test]
+fn phase_7_streaming_validation_and_secret_redaction() {
+    let key = SecretKey::new("live_super_secret_token");
+    assert!(!format!("{key:?}").contains("super_secret"));
+    assert!(!format!("{key}").contains("super_secret"));
+
+    let bad_url = StreamConfig {
+        server_url: "http://example.com".to_owned(),
+        stream_key: key.clone(),
+        ..StreamConfig::default()
+    };
+    assert!(matches!(
+        bad_url.validate().unwrap_err(),
+        RustyObsError::InvalidConfiguration(_)
+    ));
+
+    let valid = StreamConfig {
+        server_url: "rtmp://live.twitch.tv/app/".to_owned(),
+        stream_key: key,
+        ..StreamConfig::default()
+    };
+    assert!(valid.validate().is_ok());
+    assert_eq!(
+        valid.rtmp_destination(),
+        "rtmp://live.twitch.tv/app/live_super_secret_token"
+    );
+}
+
+#[test]
+fn phase_8_hardware_encoder_resolution_and_shared_frames() {
+    let parsed = AvailableEncoders::parse_ffmpeg_encoders(
+        " V....D h264_videotoolbox\n V....D hevc_videotoolbox\n V....D libx264\n",
+    );
+    let (codec, is_hw) = parsed.resolve_codec(EncoderProfile::AutoHardware, false);
+    if cfg!(target_os = "macos") {
+        assert_eq!(codec, "h264_videotoolbox");
+        assert!(is_hw);
+    } else {
+        assert_eq!(codec, "libx264");
+        assert!(!is_hw);
+    }
+
+    // RTMP forces H.264 even when HEVC is selected.
+    let (rtmp_codec, _) = parsed.resolve_codec(EncoderProfile::SoftwareHevc, true);
+    assert_eq!(rtmp_codec, "libx264");
+
+    // Shared frame reference counting works with zero pixel clones.
+    let shared = CapturedFrame {
+        width: 2,
+        height: 1,
+        timestamp_ns: 0,
+        format: PixelFormat::Rgba8,
+        bytes: vec![10, 20, 30, 255, 40, 50, 60, 255],
+    }
+    .into_shared();
+    assert_eq!(shared.to_bgra_bytes()[0..4], [30, 20, 10, 255]);
+}
+
+#[test]
+fn phase_9_filters_hotkeys_replay_webcam_vcam_profiles_and_plugin_isolation() {
+    // Audio & Video filters
+    let mut audio = vec![0.005_f32, 0.9_f32, -0.9_f32];
+    AudioFilterConfig {
+        enabled: true,
+        noise_gate_threshold: 0.02,
+        gain_db: 6.0,
+        compressor_ratio: 4.0,
+    }
+    .process_in_place(&mut audio);
+    assert_eq!(audio[0], 0.0);
+    assert!(audio[1] <= 1.0);
+
+    let mut pixels = vec![100_u8, 120, 140, 200];
+    VideoFilterConfig {
+        enabled: true,
+        brightness: 0.1,
+        contrast: 1.2,
+        opacity: 0.5,
+    }
+    .apply_in_place(&mut pixels);
+    assert_eq!(pixels[3], 100);
+
+    // Hotkeys
+    let hotkeys = HotkeyMap::default();
+    assert_eq!(
+        hotkeys.match_key("R", true, false),
+        Some(HotkeyAction::ToggleRecording)
+    );
+    assert_eq!(
+        hotkeys.match_key("s", true, true),
+        Some(HotkeyAction::ToggleStreaming)
+    );
+
+    // Replay buffer bounded eviction
+    let mut replay = ReplayBuffer::new(1);
+    for sec in 0..4_u64 {
+        replay.push_frame(
+            CapturedFrame {
+                width: 4,
+                height: 4,
+                timestamp_ns: sec * 1_000_000_000,
+                format: PixelFormat::Rgba8,
+                bytes: vec![0; 64],
+            }
+            .into_shared(),
+        );
+    }
+    assert_eq!(replay.frame_count(), 2);
+
+    // Webcam parsers & Virtual camera lifecycle
+    let mac_cams = parse_avfoundation_video_devices(
+        "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+         [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+         [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+         [AVFoundation indev @ 0x1] AVFoundation audio devices:",
+    );
+    assert_eq!(mac_cams.len(), 1);
+    assert_eq!(mac_cams[0].name, "FaceTime HD Camera");
+
+    let win_cams = parse_dshow_video_devices("[dshow] \"Integrated Webcam\" (video)\n");
+    assert_eq!(win_cams.len(), 1);
+
+    let mut vcam = VirtualCameraSink::default();
+    vcam.start().unwrap();
+    assert_eq!(vcam.state(), VirtualCameraState::Active);
+    vcam.stop();
+    assert_eq!(vcam.state(), VirtualCameraState::Stopped);
+
+    // Profiles
+    let mut profiles = ProfileManager::default();
+    profiles
+        .upsert_profile("Stream", AppConfig::default())
+        .unwrap();
+    assert!(profiles.select_profile("Stream").is_ok());
+
+    // Panic-isolated plugin architecture
+    struct PanickingPlugin;
+    impl RustyObsPlugin for PanickingPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest {
+                id: "bad-plugin".to_owned(),
+                name: "Bad Plugin".to_owned(),
+                version: "0.1.0".to_owned(),
+                capabilities: vec![PluginCapability::EventObserver],
+            }
+        }
+        fn on_event(&mut self, _event: &AppEvent) {
+            panic!("simulated plugin crash");
+        }
+    }
+
+    let mut host = PluginHost::new();
+    host.register(Box::new(PanickingPlugin));
+    host.dispatch_event(&AppEvent::CaptureStarted);
+    // Plugin must be quarantined without crashing the host or core state.
+    assert_eq!(
+        host.summaries(),
+        vec![("bad-plugin".to_owned(), false, true)]
+    );
 }

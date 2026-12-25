@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="RustyOBS"
+    Manufacturer="RustyOBS Contributors"
+    Version="0.1.0"
+    UpgradeCode="8A67D92C-5E41-4A11-94F2-09B7F5F2F310"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RustyOBS is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="RustyOBS">
+        <Component Id="MainExecutable" Guid="3D709E4E-3189-4F0F-8077-15F662B0B310">
+          <File Id="RustyObsExe" Source="target\release\rustyobs.exe" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="RustyOBS">
+        <Component Id="ApplicationShortcut" Guid="B8B6F0C9-F002-46C8-98CB-6A279AC9D110">
+          <Shortcut
+            Id="ApplicationStartMenuShortcut"
+            Name="RustyOBS"
+            Description="Native Rust Streaming and Recording Studio"
+            Target="[INSTALLFOLDER]rustyobs.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\RustyOBS" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="RustyOBS" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Package>
+</Wix>

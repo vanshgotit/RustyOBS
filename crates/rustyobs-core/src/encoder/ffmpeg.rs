@@ -1,4 +1,4 @@
-//! FFmpeg-backed H.264 / AAC recording pipeline for MP4 and MKV outputs.
+//! FFmpeg-backed H.264 / HEVC + AAC recording pipeline for MP4 and MKV outputs.
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -13,6 +13,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 use crate::audio::AudioBuffer;
 use crate::encoder::OutputContainer;
+use crate::encoder::hw::{AvailableEncoders, append_video_codec_args};
 use crate::encoder::recording::{RecordingConfig, RecordingSessionFiles};
 use crate::encoder::sync::{MediaClock, TimestampTracker};
 use crate::error::{Result, RustyObsError};
@@ -28,6 +29,8 @@ pub struct RecordingSummary {
     pub duration_ms: u64,
     pub frames_encoded: u64,
     pub bytes_written: u64,
+    pub codec_used: String,
+    pub hardware_accelerated: bool,
 }
 
 /// Locates the `ffmpeg` executable on `PATH` or common system install locations.
@@ -55,18 +58,21 @@ pub fn find_ffmpeg_binary() -> Result<PathBuf> {
     ))
 }
 
-/// Asynchronous FFmpeg recording engine with bounded A/V queues and shared media clock.
+/// Asynchronous FFmpeg recording engine with bounded A/V queues, shared `Arc` frame input,
+/// hardware acceleration with software fallback, and a shared media clock.
 #[derive(Debug)]
 pub struct FfmpegRecorder {
-    video_tx: Sender<CapturedFrame>,
+    video_tx: Sender<Arc<CapturedFrame>>,
     audio_tx: Sender<AudioBuffer>,
     stop_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<RecordingSummary>>>,
     frames_dropped: u64,
+    codec_used: &'static str,
+    hardware_accelerated: bool,
 }
 
 impl FfmpegRecorder {
-    /// Starts a new recording session writing H.264 (+ AAC when `config.include_audio`)
+    /// Starts a new recording session writing H.264/HEVC (+ AAC when `config.include_audio`)
     /// to an MKV or fragmented MP4 file.
     pub fn start(config: RecordingConfig, initial_width: u32, initial_height: u32) -> Result<Self> {
         let mut effective = config;
@@ -77,6 +83,8 @@ impl FfmpegRecorder {
         effective.validate()?;
 
         let ffmpeg_bin = find_ffmpeg_binary()?;
+        let available = AvailableEncoders::probe();
+        let (codec, hw) = available.resolve_codec(effective.encoder_profile, false);
         let files = RecordingSessionFiles::prepare(&effective.output_dir, effective.container)?;
 
         let audio_listener = if effective.include_audio {
@@ -91,7 +99,7 @@ impl FfmpegRecorder {
             .and_then(|l| l.local_addr().ok())
             .map(|a| a.port());
 
-        let child = spawn_ffmpeg_process(&ffmpeg_bin, &effective, &files, audio_port)?;
+        let child = spawn_ffmpeg_process(&ffmpeg_bin, &effective, &files, audio_port, codec)?;
 
         let (video_tx, video_rx) = bounded(VIDEO_QUEUE_CAP);
         let (audio_tx, audio_rx) = bounded(AUDIO_QUEUE_CAP);
@@ -109,6 +117,8 @@ impl FfmpegRecorder {
                     video_rx,
                     audio_rx,
                     &stop_clone,
+                    codec,
+                    hw,
                 )
             })
             .map_err(|err| {
@@ -121,11 +131,18 @@ impl FfmpegRecorder {
             stop_flag,
             worker: Some(worker),
             frames_dropped: 0,
+            codec_used: codec,
+            hardware_accelerated: hw,
         })
     }
 
     /// Enqueues a captured video frame without blocking the caller.
     pub fn push_video_frame(&mut self, frame: CapturedFrame) {
+        self.push_shared_video_frame(Arc::new(frame));
+    }
+
+    /// Enqueues a shared `Arc<CapturedFrame>` with zero pixel buffer copies.
+    pub fn push_shared_video_frame(&mut self, frame: Arc<CapturedFrame>) {
         if let Err(TrySendError::Full(_)) = self.video_tx.try_send(frame) {
             self.frames_dropped += 1;
         }
@@ -141,6 +158,20 @@ impl FfmpegRecorder {
     #[must_use]
     pub fn frames_dropped(&self) -> u64 {
         self.frames_dropped
+    }
+
+    /// Returns the FFmpeg video codec name in use (e.g. `h264_videotoolbox` or `libx264`).
+    #[inline]
+    #[must_use]
+    pub const fn codec_used(&self) -> &'static str {
+        self.codec_used
+    }
+
+    /// Returns `true` if a hardware-accelerated encoder is active.
+    #[inline]
+    #[must_use]
+    pub const fn is_hardware_accelerated(&self) -> bool {
+        self.hardware_accelerated
     }
 
     /// Signals the muxer to flush, finalizes the output file, and returns the summary.
@@ -174,6 +205,7 @@ fn spawn_ffmpeg_process(
     config: &RecordingConfig,
     files: &RecordingSessionFiles,
     audio_port: Option<u16>,
+    codec: &str,
 ) -> Result<Child> {
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.arg("-y")
@@ -203,17 +235,7 @@ fn spawn_ffmpeg_process(
             .arg(format!("tcp://127.0.0.1:{port}"));
     }
 
-    // Video encoding: H.264 with yuv420p for universal playback compatibility.
-    cmd.arg("-c:v")
-        .arg("libx264")
-        .arg("-preset")
-        .arg("veryfast")
-        .arg("-tune")
-        .arg("zerolatency")
-        .arg("-pix_fmt")
-        .arg("yuv420p")
-        .arg("-b:v")
-        .arg(format!("{}k", config.video_bitrate_kbps));
+    append_video_codec_args(&mut cmd, codec, config.video_bitrate_kbps);
 
     if audio_port.is_some() {
         cmd.arg("-c:a")
@@ -245,14 +267,17 @@ fn spawn_ffmpeg_process(
         .map_err(|err| RustyObsError::EncoderFailed(format!("failed to launch ffmpeg: {err}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_muxer_loop(
     mut child: Child,
     config: RecordingConfig,
     files: RecordingSessionFiles,
     audio_listener: Option<TcpListener>,
-    video_rx: Receiver<CapturedFrame>,
+    video_rx: Receiver<Arc<CapturedFrame>>,
     audio_rx: Receiver<AudioBuffer>,
     stop_flag: &AtomicBool,
+    codec: &str,
+    hw: bool,
 ) -> Result<RecordingSummary> {
     if let Some(ref listener) = audio_listener {
         let _ = listener.set_nonblocking(true);
@@ -270,11 +295,10 @@ fn run_muxer_loop(
     let expected_frame_bytes = (config.width as usize)
         .saturating_mul(config.height as usize)
         .saturating_mul(4);
-    let mut last_rgba_frame: Option<Vec<u8>> = None;
+    let mut last_rgba_frame: Option<Arc<CapturedFrame>> = None;
     let mut next_tick = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
-        // Non-blocking accept so FFmpeg can open pipe:0 and tcp:// in any order without deadlocking.
         if audio_stream.is_none()
             && let Some(ref listener) = audio_listener
             && let Ok((stream, _)) = listener.accept()
@@ -283,7 +307,6 @@ fn run_muxer_loop(
             audio_stream = Some(stream);
         }
 
-        // Drain available audio packets once FFmpeg's audio input socket connects.
         if let Some(ref mut stream) = audio_stream {
             while let Ok(buf) = audio_rx.try_recv() {
                 tracker.record_audio_pts(clock.elapsed_ns());
@@ -291,8 +314,7 @@ fn run_muxer_loop(
             }
         }
 
-        // Pull latest video frame if available.
-        let mut latest_frame: Option<CapturedFrame> = None;
+        let mut latest_frame: Option<Arc<CapturedFrame>> = None;
         while let Ok(frame) = video_rx.try_recv() {
             latest_frame = Some(frame);
         }
@@ -301,13 +323,13 @@ fn run_muxer_loop(
             && frame.format == PixelFormat::Rgba8
             && frame.bytes.len() == expected_frame_bytes
         {
-            last_rgba_frame = Some(frame.bytes);
+            last_rgba_frame = Some(frame);
         }
 
         let now = Instant::now();
         if now >= next_tick {
-            if let Some(ref bytes) = last_rgba_frame {
-                if let Err(err) = stdin.write_all(bytes) {
+            if let Some(ref frame) = last_rgba_frame {
+                if let Err(err) = stdin.write_all(&frame.bytes) {
                     tracing::warn!(error = %err, "ffmpeg video pipe write failed");
                     break;
                 }
@@ -323,7 +345,6 @@ fn run_muxer_loop(
         thread::sleep(Duration::from_millis(2));
     }
 
-    // Flush remaining audio packets and close pipes so FFmpeg finalizes container headers.
     drop(stdin);
     drop(audio_stream);
 
@@ -334,7 +355,7 @@ fn run_muxer_loop(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(RustyObsError::EncoderFailed(format!(
-            "ffmpeg exited with {}: {}",
+            "ffmpeg ({codec}) exited with {}: {}",
             output.status,
             stderr.trim()
         )));
@@ -349,10 +370,12 @@ fn run_muxer_loop(
         duration_ms,
         frames_encoded: tracker.video_frames_encoded,
         bytes_written,
+        codec_used: codec.to_owned(),
+        hardware_accelerated: hw,
     })
 }
 
-fn write_stereo_f32le(stream: &mut TcpStream, buf: &AudioBuffer) {
+pub(crate) fn write_stereo_f32le(stream: &mut TcpStream, buf: &AudioBuffer) {
     let ch = usize::from(buf.channels.max(1));
     let mut bytes = Vec::with_capacity((buf.samples.len() / ch) * 8);
 

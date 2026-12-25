@@ -1,6 +1,7 @@
-//! Audio capture, buffering, metering, and mixer subsystem.
+//! Audio capture, filtering, buffering, metering, and mixer subsystem.
 
 pub mod engine;
+pub mod filters;
 pub mod pipeline;
 
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use crate::core::AudioChannelId;
 use crate::error::{Result, RustyObsError};
 
 pub use self::engine::CpalAudioEngine;
+pub use self::filters::AudioFilterConfig;
 pub use self::pipeline::{
     AudioBuffer, AudioCaptureEvent, AudioRingBuffer, AudioSampleFormat, compute_peak_percent,
     resample_linear,
@@ -24,13 +26,15 @@ pub struct AudioDeviceInfo {
 }
 
 /// Mixer channel state for a single audio input or desktop output bus.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioChannel {
     pub id: AudioChannelId,
     pub name: String,
     pub volume_percent: u8,
     pub muted: bool,
     pub peak_level_percent: u8,
+    #[serde(default)]
+    pub filter: AudioFilterConfig,
 }
 
 impl AudioChannel {
@@ -43,12 +47,13 @@ impl AudioChannel {
             volume_percent: 100,
             muted: false,
             peak_level_percent: 0,
+            filter: AudioFilterConfig::default(),
         }
     }
 }
 
-/// Manages audio mixer channels, volume, and mute state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Manages audio mixer channels, volume, mute, and DSP filter state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioMixer {
     channels: Vec<AudioChannel>,
 }
@@ -88,6 +93,17 @@ impl AudioMixer {
     pub fn set_muted(&mut self, channel_id: &AudioChannelId, muted: bool) -> Result<()> {
         let channel = self.channel_mut(channel_id)?;
         channel.muted = muted;
+        Ok(())
+    }
+
+    /// Updates DSP filter settings for the specified channel.
+    pub fn set_filter(
+        &mut self,
+        channel_id: &AudioChannelId,
+        filter: AudioFilterConfig,
+    ) -> Result<()> {
+        let channel = self.channel_mut(channel_id)?;
+        channel.filter = filter;
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use crate::audio::AudioMixer;
 use crate::config::AppConfig;
 use crate::core::{AppCommand, AppEvent, CaptureState, RecordingState, StreamingState};
 use crate::error::{Result, RustyObsError};
+use crate::plugins::PluginHost;
 use crate::scenes::SceneCollection;
 
 /// Single source of truth for rustyOBS application state.
@@ -42,10 +43,25 @@ impl AppState {
 
     /// Processes a single [`AppCommand`], updating state atomically and returning
     /// any emitted [`AppEvent`]s.
-    ///
-    /// Note: Phase 0 updates state transitions synchronously in memory; later phases
-    /// will coordinate real capture, encoding, and streaming workers off the UI thread.
     pub fn apply(&mut self, command: AppCommand) -> Result<Vec<AppEvent>> {
+        self.apply_inner(command)
+    }
+
+    /// Processes a single [`AppCommand`] and dispatches emitted events to a
+    /// panic-isolated [`PluginHost`].
+    pub fn apply_with_plugins(
+        &mut self,
+        command: AppCommand,
+        plugins: &mut PluginHost,
+    ) -> Result<Vec<AppEvent>> {
+        let events = self.apply_inner(command)?;
+        for event in &events {
+            plugins.dispatch_event(event);
+        }
+        Ok(events)
+    }
+
+    fn apply_inner(&mut self, command: AppCommand) -> Result<Vec<AppEvent>> {
         match command {
             AppCommand::StartCapture => {
                 if self.capture_state != CaptureState::Idle {
@@ -129,6 +145,13 @@ impl AppState {
                     name: stored_name,
                 }])
             }
+            AppCommand::DuplicateScene { scene_id } => {
+                let (new_id, name) = self.scenes.duplicate_scene(&scene_id)?;
+                Ok(vec![AppEvent::SceneCreated {
+                    scene_id: new_id,
+                    name,
+                }])
+            }
             AppCommand::DeleteScene { scene_id } => {
                 let prev_active = self.scenes.active_scene_id().cloned();
                 self.scenes.delete_scene(&scene_id)?;
@@ -158,6 +181,10 @@ impl AppState {
                     scene_id,
                     new_index: target,
                 }])
+            }
+            AppCommand::SetTransition { transition } => {
+                self.scenes.transition = transition;
+                Ok(vec![AppEvent::TransitionChanged { transition }])
             }
             AppCommand::AddSource { scene_id, name } => {
                 let (source_id, stored_name) = self.scenes.add_source(&scene_id, name)?;
@@ -246,6 +273,10 @@ impl AppState {
             AppCommand::SetAudioMuted { channel_id, muted } => {
                 self.audio_mixer.set_muted(&channel_id, muted)?;
                 Ok(vec![AppEvent::AudioMutedChanged { channel_id, muted }])
+            }
+            AppCommand::SetAudioFilter { channel_id, filter } => {
+                self.audio_mixer.set_filter(&channel_id, filter)?;
+                Ok(vec![AppEvent::AudioFilterChanged { channel_id, filter }])
             }
         }
     }

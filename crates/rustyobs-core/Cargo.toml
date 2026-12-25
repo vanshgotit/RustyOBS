@@ -11,6 +11,10 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[[bench]]
+name = "pipeline_bench"
+harness = false
+
 [dependencies]
 cpal.workspace = true
 crossbeam-channel.workspace = true

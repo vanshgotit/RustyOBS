@@ -1,11 +1,46 @@
-//! Scene and source domain models, transforms, and collection management.
+//! Scene and source domain models, transforms, transitions, and collection persistence.
+
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::{SceneId, SourceId};
 use crate::error::{Result, RustyObsError};
 
-/// Normalized (`0.0..=1.0`) position and size of a source within the canvas.
+/// Normalized (`0.0..=0.45`) edge crop fractions applied to a source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceCrop {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl SourceCrop {
+    /// Clamps crop values so opposite edges never overlap or invert.
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        Self {
+            left: self.left.clamp(0.0, 0.45),
+            top: self.top.clamp(0.0, 0.45),
+            right: self.right.clamp(0.0, 0.45),
+            bottom: self.bottom.clamp(0.0, 0.45),
+        }
+    }
+
+    /// Returns the remaining visible fraction `(width_frac, height_frac)`.
+    #[must_use]
+    pub fn visible_fraction(self) -> (f32, f32) {
+        let c = self.clamped();
+        (
+            (1.0 - c.left - c.right).max(0.05),
+            (1.0 - c.top - c.bottom).max(0.05),
+        )
+    }
+}
+
+/// Normalized (`0.0..=1.0`) position, size, and crop of a source within the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SourceTransform {
     pub x: f32,
@@ -13,6 +48,8 @@ pub struct SourceTransform {
     pub width: f32,
     pub height: f32,
     pub preserve_aspect: bool,
+    #[serde(default)]
+    pub crop: SourceCrop,
 }
 
 impl Default for SourceTransform {
@@ -23,12 +60,13 @@ impl Default for SourceTransform {
             width: 1.0,
             height: 1.0,
             preserve_aspect: true,
+            crop: SourceCrop::default(),
         }
     }
 }
 
 impl SourceTransform {
-    /// Clamps position and size to valid normalized canvas bounds.
+    /// Clamps position, size, and crop to valid normalized canvas bounds.
     #[must_use]
     pub fn clamped(self) -> Self {
         let width = self.width.clamp(0.1, 1.0);
@@ -41,6 +79,60 @@ impl SourceTransform {
             width,
             height,
             preserve_aspect: self.preserve_aspect,
+            crop: self.crop.clamped(),
+        }
+    }
+}
+
+/// Built-in and custom scene transition styles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionKind {
+    Cut,
+    #[default]
+    Fade,
+    SlideLeft,
+    SlideRight,
+    Zoom,
+}
+
+impl TransitionKind {
+    /// Human-readable transition name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cut => "Cut",
+            Self::Fade => "Fade",
+            Self::SlideLeft => "Slide Left",
+            Self::SlideRight => "Slide Right",
+            Self::Zoom => "Zoom",
+        }
+    }
+
+    /// Cycles to the next transition style.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Cut => Self::Fade,
+            Self::Fade => Self::SlideLeft,
+            Self::SlideLeft => Self::SlideRight,
+            Self::SlideRight => Self::Zoom,
+            Self::Zoom => Self::Cut,
+        }
+    }
+}
+
+/// Active transition settings used when switching scenes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneTransition {
+    pub kind: TransitionKind,
+    pub duration_ms: u32,
+}
+
+impl Default for SceneTransition {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::Fade,
+            duration_ms: 250,
         }
     }
 }
@@ -50,6 +142,9 @@ impl SourceTransform {
 pub enum SourceKind {
     #[default]
     LiveCapture,
+    Webcam {
+        device_id: String,
+    },
     ColorOverlay {
         color_hex: u32,
     },
@@ -116,20 +211,30 @@ impl Scene {
     }
 }
 
-/// Manages all scenes, deterministic ID allocation, and the active scene selection.
+/// Manages all scenes, deterministic ID allocation, transitions, and active scene selection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneCollection {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     scenes: Vec<Scene>,
     active_scene_id: Option<SceneId>,
+    #[serde(default)]
+    pub transition: SceneTransition,
     next_scene_seq: u64,
     next_source_seq: u64,
+}
+
+const fn default_schema_version() -> u32 {
+    1
 }
 
 impl Default for SceneCollection {
     fn default() -> Self {
         let mut collection = Self {
+            schema_version: 1,
             scenes: Vec::with_capacity(1),
             active_scene_id: None,
+            transition: SceneTransition::default(),
             next_scene_seq: 1,
             next_source_seq: 1,
         };
@@ -194,6 +299,40 @@ impl SceneCollection {
             self.active_scene_id = Some(id.clone());
         }
         Ok(id)
+    }
+
+    /// Duplicates an existing scene and all of its sources with fresh identifiers.
+    pub fn duplicate_scene(&mut self, scene_id: &SceneId) -> Result<(SceneId, String)> {
+        let original = self
+            .scenes
+            .iter()
+            .find(|s| &s.id == scene_id)
+            .ok_or_else(|| RustyObsError::SceneNotFound(scene_id.to_string()))?
+            .clone();
+
+        let new_id = SceneId::new(format!("scene-{}", self.next_scene_seq));
+        self.next_scene_seq += 1;
+        let new_name = format!("{} (Copy)", original.name);
+
+        let mut duplicated_sources = Vec::with_capacity(original.sources.len());
+        for src in original.sources {
+            let src_id = SourceId::new(format!("source-{}", self.next_source_seq));
+            self.next_source_seq += 1;
+            duplicated_sources.push(Source {
+                id: src_id,
+                name: src.name,
+                enabled: src.enabled,
+                kind: src.kind,
+                transform: src.transform,
+            });
+        }
+
+        self.scenes.push(Scene {
+            id: new_id.clone(),
+            name: new_name.clone(),
+            sources: duplicated_sources,
+        });
+        Ok((new_id, new_name))
     }
 
     /// Deletes a scene by ID. At least one scene must remain.
@@ -348,12 +487,77 @@ impl SceneCollection {
         Ok(target)
     }
 
+    /// Exports the scene collection as pretty-printed TOML.
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self)
+            .map_err(|err| RustyObsError::InvalidConfiguration(err.to_string()))
+    }
+
+    /// Imports and validates a scene collection from TOML.
+    pub fn from_toml_str(input: &str) -> Result<Self> {
+        let mut parsed: Self = toml::from_str(input)
+            .map_err(|err| RustyObsError::InvalidConfiguration(err.to_string()))?;
+        if parsed.scenes.is_empty() {
+            return Err(RustyObsError::InvalidConfiguration(
+                "imported scene collection must contain at least one scene".to_owned(),
+            ));
+        }
+        if parsed.active_scene().is_none() {
+            parsed.active_scene_id = parsed.scenes.first().map(|s| s.id.clone());
+        }
+        Ok(parsed)
+    }
+
+    /// Saves this scene collection atomically to `path`.
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                RustyObsError::OutputFailed(format!(
+                    "failed to create scene config directory {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let body = self.to_toml_string()?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, body).map_err(|err| {
+            RustyObsError::OutputFailed(format!(
+                "failed to write scene collection {}: {err}",
+                tmp.display()
+            ))
+        })?;
+        fs::rename(&tmp, path).map_err(|err| {
+            RustyObsError::OutputFailed(format!(
+                "failed to save scene collection {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Loads a scene collection from `path`.
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            RustyObsError::InvalidConfiguration(format!(
+                "failed to read scene collection {}: {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_toml_str(&raw)
+    }
+
     fn scene_mut(&mut self, scene_id: &SceneId) -> Result<&mut Scene> {
         self.scenes
             .iter_mut()
             .find(|s| &s.id == scene_id)
             .ok_or_else(|| RustyObsError::SceneNotFound(scene_id.to_string()))
     }
+}
+
+/// Returns the default persistent scene collection file path for the current OS.
+#[must_use]
+pub fn default_scenes_path() -> PathBuf {
+    crate::config::default_config_dir().join("scenes.toml")
 }
 
 fn validate_name(raw: &str, label: &str) -> Result<String> {
