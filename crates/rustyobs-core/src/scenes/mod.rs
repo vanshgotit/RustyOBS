@@ -773,6 +773,26 @@ impl SceneCollection {
         Ok(())
     }
 
+    /// Relinks an image or media source and its recovery metadata to a new path.
+    pub fn relink_source_file(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        path: PathBuf,
+    ) -> Result<()> {
+        let source = self.source_mut(scene_id, source_id)?;
+        match &mut source.kind {
+            SourceKind::ImageFile { path: current } | SourceKind::MediaFile { path: current } => {
+                *current = path.clone();
+                source.file_path = Some(path);
+                Ok(())
+            }
+            _ => Err(RustyObsError::InvalidConfiguration(
+                "only image and media sources can be relinked".to_owned(),
+            )),
+        }
+    }
+
     /// Lists file-backed sources whose configured path is missing or not a regular file.
     #[must_use]
     pub fn missing_source_files(&self) -> Vec<MissingSourceFile> {

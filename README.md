@@ -56,7 +56,7 @@ The goal is a fast, understandable studio that can grow without turning its core
 - **Media sources:** the source model and UI entry exist; video playback and audio routing are not wired up yet.
 - **Specialized capture:** Syphon, dedicated Game Capture/backend selection, and DeckLink/AJA require separate integrations and remain pending.
 - **Importers:** OBS, Streamlabs, and XSplit project import is not implemented yet.
-- **Missing-file finder:** path-recovery primitives exist; a full user-facing scan-and-relink workflow remains to be finished.
+- **Missing-file finder:** use **Find Missing** in the Sources dock, choose search folders, and matching image/media files are relinked by basename. Ambiguous matches currently take the first discovered path.
 - **Cross-platform hardware QA:** Windows and Linux builds are covered by CI, but capture/audio/encoder behavior still needs hands-on validation on real machines.
 
 Check [PHASES.md](PHASES.md) for the longer runway and [OBS-features.csv](OBS-features.csv) for the feature-by-feature ledger.

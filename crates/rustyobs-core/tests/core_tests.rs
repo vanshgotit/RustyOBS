@@ -1184,6 +1184,23 @@ fn source_groups_nested_scenes_flips_blends_filters_and_file_recovery() {
         .search_for_missing_source_file(&parent_id, &image_source, std::slice::from_ref(&temp_root))
         .unwrap();
     assert_eq!(replacement, located_file);
+    state
+        .apply(AppCommand::RelinkSourceFile {
+            scene_id: parent_id.clone(),
+            source_id: image_source.clone(),
+            path: replacement,
+        })
+        .unwrap();
+    assert!(state.scenes.missing_source_files().is_empty());
+    let source = state
+        .scenes
+        .get(&parent_id)
+        .unwrap()
+        .sources
+        .iter()
+        .find(|source| source.id == image_source)
+        .unwrap();
+    assert!(matches!(&source.kind, SourceKind::ImageFile { path } if path == &located_file));
     let _ = std::fs::remove_dir_all(temp_root);
 }
 

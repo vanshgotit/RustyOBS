@@ -283,6 +283,19 @@ impl AppState {
                     path,
                 }])
             }
+            AppCommand::RelinkSourceFile {
+                scene_id,
+                source_id,
+                path,
+            } => {
+                self.scenes
+                    .relink_source_file(&scene_id, &source_id, path.clone())?;
+                Ok(vec![AppEvent::SourceFilePathChanged {
+                    scene_id,
+                    source_id,
+                    path: Some(path),
+                }])
+            }
             AppCommand::GroupSources {
                 scene_id,
                 source_ids,

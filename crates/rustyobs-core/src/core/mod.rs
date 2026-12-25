@@ -194,6 +194,11 @@ pub enum AppCommand {
         source_id: SourceId,
         path: Option<PathBuf>,
     },
+    RelinkSourceFile {
+        scene_id: SceneId,
+        source_id: SourceId,
+        path: PathBuf,
+    },
     GroupSources {
         scene_id: SceneId,
         source_ids: Vec<SourceId>,

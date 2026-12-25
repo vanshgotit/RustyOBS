@@ -310,12 +310,12 @@ Recording and streaming come after the capture pipeline is stable.
 Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](OBS-features.csv):
 
 - **Done:** 52 features
-- **Partial:** 33 features
-- **To do:** 150 features
+- **Partial:** 35 features
+- **To do:** 148 features
 
 | Area | Implemented (`Done`) | Partial (`Partial`) | Pending (`To do`) |
 |---|---|---|---|
-| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override, nested scenes, scene filters | Missing-file path tracking and directory search API | OBS/Streamlabs/XSplit importers, missing-file UI and replacement flow |
+| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override, nested scenes, scene filters | Missing-file folder search and relink by basename | OBS/Streamlabs/XSplit importers, ambiguous-match review and broader missing-file repair |
 | **Sources & Transform** | Add/remove/rename/duplicate/lock sources, show/hide, color overlay, edge crop, reorder, multi-select/delete, drag to move, flip, blending modes, position/size/rotation/aspect/center edit, copy/paste/reset transform | Groups, drag resize handles, image alpha/unload behavior, Text/Media/Browser runtimes | Remaining source types and advanced source controls |
 | **Preview & Studio Mode** | Live composed preview, zoom/pan controls and wheel gestures | Snapping guides, scene-edit undo/redo, manual T-bar transition scrubbing | Separate Preview/Program scenes, sensitivity settings, full transition workflow |
 | **Transitions** | Cut, Fade, directional Slide & Swipe (Left/Right/Up/Down), Zoom | Fade to Color (black), procedural Luma Wipe, procedural Stinger band | Configurable fade color/peak, luma image/softness/invert, video/audio stinger assets and transition point |
@@ -324,4 +324,4 @@ Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](O
 | **Recording & Replay** | Start/stop recording, configurable recording folder, MKV, fragmented MP4, crash recovery, Replay Buffer (start/stop/save) | — | Pause/resume, hybrid MP4/MOV, remuxer, chapter markers, auto-splitting, low-disk guard |
 | **Virtual Camera & Screenshots** | — | Virtual camera sink lifecycle | OS driver registration (CoreMediaIO / DirectShow / `v4l2loopback`), screenshots |
 | **Encoders & Streaming** | `libx264`, `AAC`, RTMP/RTMPS start/stop, auto-reconnect | `VideoToolbox`/`NVENC`/`AMF`/`QSV`/`VA-API` H.264/HEVC via FFmpeg | Rate control modes (CBR/VBR/CRF/CQP), AV1, SRT/RIST/WHIP/HLS, Twitch/YouTube account docks |
-| **Interface, Hotkeys & Extensibility** | OBS Yami-style docks, theme variants (`Yami`/`Dark`/`Grey`/`Rachni`), Status bar, Profiles (new/rename/duplicate/remove/switch) | Hotkeys (in-window), Permission onboarding, Panic-isolated `PluginHost`, Crash/Log infrastructure | Movable/floating docks, full Settings dialog, Stats dock, Projectors/Multiview, WebSocket server, Lua/Python scripting, auto-updater |
+| **Interface, Hotkeys & Extensibility** | OBS Yami-style docks, theme variants (`Yami`/`Dark`/`Grey`/`Rachni`), Status bar, Profiles (new/rename/duplicate/remove/switch) | Basic settings dialog (canvas presets/FPS/cursor), capture/stream/recording stats, Hotkeys (in-window), Permission onboarding, panic-isolated `PluginHost`, Crash/Log infrastructure | Movable/floating docks, full Settings pages, CPU/memory/disk stats, Projectors/Multiview, WebSocket server, Lua/Python scripting, auto-updater |

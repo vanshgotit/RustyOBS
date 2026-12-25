@@ -133,6 +133,8 @@ pub(crate) struct StudioView {
     rename_cursor: usize,
     show_properties: bool,
     show_settings: bool,
+    show_settings_dialog: bool,
+    show_stats: bool,
     studio_mode: bool,
     scene_grid_mode: bool,
     theme_variant: theme::ThemeVariant,
@@ -229,6 +231,8 @@ impl StudioView {
             rename_cursor: 0,
             show_properties: false,
             show_settings: false,
+            show_settings_dialog: false,
+            show_stats: false,
             studio_mode: false,
             scene_grid_mode: false,
             theme_variant: theme::ThemeVariant::Yami,
@@ -1003,6 +1007,51 @@ impl StudioView {
                         cx,
                     );
                 }
+            });
+        })
+        .detach();
+    }
+
+    fn find_missing_source_files(&mut self, cx: &mut Context<Self>) {
+        let missing = self.state.scenes.missing_source_files();
+        if missing.is_empty() {
+            self.status_message = "No missing source files".to_owned();
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Choose folders to search for missing source files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(roots))) = receiver.await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let mut repaired = 0;
+                for missing_file in &missing {
+                    if let Some(path) = view.state.scenes.search_for_missing_source_file(
+                        &missing_file.scene_id,
+                        &missing_file.source_id,
+                        &roots,
+                    ) {
+                        view.dispatch(
+                            AppCommand::RelinkSourceFile {
+                                scene_id: missing_file.scene_id.clone(),
+                                source_id: missing_file.source_id.clone(),
+                                path,
+                            },
+                            "Relinked missing source",
+                            cx,
+                        );
+                        repaired += 1;
+                    }
+                }
+                view.status_message =
+                    format!("Relinked {repaired} of {} missing files", missing.len());
+                cx.notify();
             });
         })
         .detach();
@@ -1937,6 +1986,13 @@ impl StudioView {
                         );
                     }
                 },
+                cx,
+            ))
+            .child(action_button(
+                "source-find-missing",
+                "Find Missing",
+                theme::BG_DOCK_HEADER,
+                |this, cx| this.find_missing_source_files(cx),
                 cx,
             ))
             .child(action_button(
@@ -4000,10 +4056,21 @@ impl StudioView {
                 .child(control_button(
                     "ctrl-settings",
                     "Settings",
-                    self.show_settings,
+                    self.show_settings_dialog,
                     theme::OBS_BLUE_SELECTED,
                     |this, cx| {
-                        this.show_settings = !this.show_settings;
+                        this.show_settings_dialog = !this.show_settings_dialog;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(control_button(
+                    "ctrl-stats",
+                    "Stats",
+                    self.show_stats,
+                    theme::OBS_BLUE_SELECTED,
+                    |this, cx| {
+                        this.show_stats = !this.show_stats;
                         cx.notify();
                     },
                     cx,
@@ -4241,6 +4308,198 @@ impl gpui::Render for StudioView {
                         },
                         cx,
                     )),
+            );
+        }
+
+        if self.show_stats {
+            let capture = self.capture_backend.metrics();
+            let stream = self.streamer.as_ref().map(|streamer| streamer.stats());
+            let recording_secs = self
+                .recording_started_at
+                .map_or(0, |started| started.elapsed().as_secs());
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(42.0))
+                    .right(px(16.0))
+                    .w(px(290.0))
+                    .p(px(12.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme::BG_DOCK))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_ACTIVE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(div().text_size(px(14.0)).child("Performance Stats"))
+                    .child(div().text_size(px(11.0)).child(format!(
+                        "Capture: {} frames · {} dropped · {}x{}",
+                        capture.frames_received,
+                        capture.frames_dropped,
+                        capture.last_width,
+                        capture.last_height
+                    )))
+                    .child(div().text_size(px(11.0)).child(format!(
+                        "Recording: {} · {}s",
+                        if self.state.recording_state == RecordingState::Recording {
+                            "active"
+                        } else {
+                            "idle"
+                        },
+                        recording_secs
+                    )))
+                    .child(div().text_size(px(11.0)).child(match stream {
+                        Some(stats) => format!(
+                            "Stream: {} sent · {} dropped · {} ms",
+                            stats.frames_sent, stats.frames_dropped, stats.uptime_ms
+                        ),
+                        None => "Stream: idle".to_owned(),
+                    }))
+                    .child(action_button(
+                        "stats-close",
+                        "Close",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.show_stats = false;
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+        }
+
+        if self.show_settings_dialog {
+            let resolution = format!(
+                "{} × {}",
+                self.state.config.canvas_width, self.state.config.canvas_height
+            );
+            let fps = self.state.config.fps;
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(0x000000))
+                    .child(
+                        div()
+                            .w(px(520.0))
+                            .p(px(18.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::BG_DOCK))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_ACTIVE))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(div().text_size(px(18.0)).child("Studio Settings"))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .child(format!("Base canvas: {resolution}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(action_button(
+                                        "settings-720p",
+                                        "1280 × 720",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.state.config.canvas_width = 1280;
+                                            this.state.config.canvas_height = 720;
+                                            this.persist_workspace();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-1080p",
+                                        "1920 × 1080",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.state.config.canvas_width = 1920;
+                                            this.state.config.canvas_height = 1080;
+                                            this.persist_workspace();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-1440p",
+                                        "2560 × 1440",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.state.config.canvas_width = 2560;
+                                            this.state.config.canvas_height = 1440;
+                                            this.persist_workspace();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .child(format!("Frame rate: {fps} fps")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(action_button(
+                                        "settings-fps-down",
+                                        "−",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.state.config.fps =
+                                                this.state.config.fps.saturating_sub(1).max(1);
+                                            this.persist_workspace();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-fps-up",
+                                        "+",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.state.config.fps =
+                                                (this.state.config.fps + 1).min(240);
+                                            this.persist_workspace();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                            .child(action_button(
+                                "settings-cursor",
+                                if self.state.config.show_cursor {
+                                    "Cursor: shown"
+                                } else {
+                                    "Cursor: hidden"
+                                },
+                                theme::BG_BUTTON,
+                                |this, cx| {
+                                    this.state.config.show_cursor = !this.state.config.show_cursor;
+                                    this.persist_workspace();
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                "settings-close",
+                                "Done",
+                                theme::OBS_BLUE_SELECTED,
+                                |this, cx| {
+                                    this.show_settings_dialog = false;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
+                    ),
             );
         }
 
