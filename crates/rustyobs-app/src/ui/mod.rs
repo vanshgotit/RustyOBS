@@ -35,7 +35,7 @@ use rustyobs_core::encoder::{
 use rustyobs_core::plugins::PluginHost;
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
-use rustyobs_core::video::CapturedFrame;
+use rustyobs_core::video::{CapturedFrame, VideoFilterConfig};
 use rustyobs_core::{
     AppCommand, AppState, CaptureState, RecordingState, SceneId, SceneTransition, SourceCrop,
     SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
@@ -99,6 +99,7 @@ pub(crate) struct StudioView {
     latest_screen_frame: Option<Arc<CapturedFrame>>,
     latest_webcam_frame: Option<Arc<CapturedFrame>>,
     preview_image: Option<Arc<RenderImage>>,
+    composed_preview_image: Option<Arc<RenderImage>>,
     webcam_preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
     audio_polling: bool,
@@ -180,6 +181,7 @@ impl StudioView {
             latest_screen_frame: None,
             latest_webcam_frame: None,
             preview_image: None,
+            composed_preview_image: None,
             webcam_preview_image: None,
             preview_polling: false,
             audio_polling: false,
@@ -573,21 +575,44 @@ impl StudioView {
                     }
 
                     // Composite the active scene into recording/streaming/replay/vcam outputs.
+                    let scene_needs_composite_preview =
+                        view.state.scenes.active_scene().is_some_and(|scene| {
+                            scene.filters.iter().any(|filter| filter.enabled)
+                                || scene.sources.iter().any(|source| {
+                                    matches!(source.kind, SourceKind::NestedScene { .. })
+                                })
+                        });
                     let needs_output = view.recorder.is_some()
                         || view.streamer.is_some()
                         || view.replay_active
                         || view.vcam_sink.state() == VirtualCameraState::Active;
                     if (frame_updated || needs_output)
-                        && let Some(scene) = view.state.scenes.active_scene()
+                        && let Some(scene_id) = view.state.scenes.active_scene_id().cloned()
                     {
                         let (out_w, out_h) = view.recording_dimensions;
-                        if let Some(composed) = PreviewRenderer::compose_output_frame(
-                            scene,
+                        if let Some(composed) = PreviewRenderer::compose_collection_output_frame(
+                            &view.state.scenes,
+                            &scene_id,
                             out_w,
                             out_h,
                             view.latest_screen_frame.as_ref(),
                             view.latest_webcam_frame.as_ref(),
                         ) {
+                            if scene_needs_composite_preview
+                                && let Some(rgba) = image::RgbaImage::from_raw(
+                                    composed.width,
+                                    composed.height,
+                                    composed.to_bgra_bytes(),
+                                )
+                            {
+                                let render_img =
+                                    Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba),]));
+                                if let Some(prev) = view.composed_preview_image.replace(render_img)
+                                {
+                                    cx.drop_image(prev, None);
+                                }
+                                should_notify = true;
+                            }
                             if let Some(ref mut recorder) = view.recorder {
                                 recorder.push_shared_video_frame(Arc::clone(&composed));
                             }
@@ -625,6 +650,9 @@ impl StudioView {
                 self.sync_selected_source();
                 if is_scene_switch {
                     self.transition_started_at = Some(Instant::now());
+                    if let Some(prev) = self.composed_preview_image.take() {
+                        cx.drop_image(prev, None);
+                    }
                 }
                 self.persist_workspace();
                 self.status_message = label.to_owned();
@@ -1229,6 +1257,7 @@ impl StudioView {
                             SourceKind::LiveCapture => "🖥",
                             SourceKind::Webcam { .. } => "📷",
                             SourceKind::ColorOverlay { .. } => "▣",
+                            SourceKind::NestedScene { .. } => "▱",
                         };
 
                         div()
@@ -1368,6 +1397,43 @@ impl StudioView {
                         );
                         this.start_webcam_if_needed(&device_id, cx);
                     }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-add-scene",
+                "▱",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    let Some(parent_id) = this.state.scenes.active_scene_id().cloned() else {
+                        return;
+                    };
+                    let Some(nested) = this
+                        .state
+                        .scenes
+                        .scenes()
+                        .iter()
+                        .find(|scene| scene.id != parent_id)
+                        .map(|scene| (scene.id.clone(), scene.name.clone()))
+                    else {
+                        this.show_toast(
+                            "Create another scene first",
+                            "A nested scene must reference a different scene.",
+                            false,
+                            cx,
+                        );
+                        return;
+                    };
+                    this.dispatch(
+                        AppCommand::AddOverlaySource {
+                            scene_id: parent_id,
+                            name: format!("{} (Nested)", nested.1),
+                            kind: SourceKind::NestedScene { scene_id: nested.0 },
+                            transform: SourceTransform::default(),
+                        },
+                        "Added nested scene source",
+                        cx,
+                    );
                 },
                 cx,
             ))
@@ -1633,7 +1699,30 @@ impl StudioView {
             })
             .unwrap_or_default();
 
-        let compositor_stage = if layers.is_empty() {
+        let composite_preview = self.composed_preview_image.as_ref().filter(|_| {
+            active_scene.is_some_and(|scene| {
+                scene.filters.iter().any(|filter| filter.enabled)
+                    || scene
+                        .sources
+                        .iter()
+                        .any(|source| matches!(source.kind, SourceKind::NestedScene { .. }))
+            })
+        });
+        let compositor_stage = if let Some(preview) = composite_preview {
+            div()
+                .relative()
+                .w(px(stage_rect.width))
+                .h(px(stage_rect.height))
+                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .overflow_hidden()
+                .child(
+                    img(Arc::clone(preview))
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                )
+        } else if layers.is_empty() {
             div()
                 .flex()
                 .w(px(stage_rect.width))
@@ -1724,6 +1813,16 @@ impl StudioView {
                             .text_size(px(12.0))
                             .text_color(rgb(theme::TEXT_PRIMARY))
                             .child(layer.name);
+                    }
+                    SourceKind::NestedScene { scene_id } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Nested scene: {scene_id}"));
                     }
                 }
 
@@ -2274,6 +2373,48 @@ impl StudioView {
                     this.persist_workspace();
                     this.status_message = format!("Base resolution: {}x{}", next.0, next.1);
                     cx.notify();
+                },
+                cx,
+            ))
+            .child(action_button(
+                "drawer-scene-filter",
+                if self
+                    .state
+                    .scenes
+                    .active_scene()
+                    .is_some_and(|scene| scene.filters.iter().any(|filter| filter.enabled))
+                {
+                    "Scene Filter: ON"
+                } else {
+                    "Scene Filter: OFF"
+                },
+                theme::BG_BUTTON,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let enabled =
+                            this.state.scenes.active_scene().is_some_and(|scene| {
+                                scene.filters.iter().any(|filter| filter.enabled)
+                            });
+                        let filters = if enabled {
+                            Vec::new()
+                        } else {
+                            vec![VideoFilterConfig {
+                                enabled: true,
+                                brightness: 0.04,
+                                contrast: 1.08,
+                                ..VideoFilterConfig::default()
+                            }]
+                        };
+                        this.dispatch(
+                            AppCommand::SetSceneFilters { scene_id, filters },
+                            if enabled {
+                                "Disabled scene filter"
+                            } else {
+                                "Enabled scene filter"
+                            },
+                            cx,
+                        );
+                    }
                 },
                 cx,
             ))

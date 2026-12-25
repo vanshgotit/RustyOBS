@@ -5,10 +5,13 @@
 //! GPUI composites the resulting layers onto Metal (macOS), DirectX (Windows),
 //! or Vulkan (Linux).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::SourceId;
-use crate::scenes::{Scene, SourceCrop, SourceKind, SourceTransform, TransitionKind};
+use crate::core::{SceneId, SourceId};
+use crate::scenes::{
+    Scene, SceneCollection, SourceCrop, SourceKind, SourceTransform, TransitionKind,
+};
 use crate::video::{CapturedFrame, PixelFormat};
 
 /// A rectangle in normalized (`0.0..=1.0`) or pixel coordinates.
@@ -179,6 +182,88 @@ impl PreviewRenderer {
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
     ) -> Option<Arc<CapturedFrame>> {
+        Self::compose_output_frame_with_nested(
+            scene,
+            out_width,
+            out_height,
+            screen_frame,
+            webcam_frame,
+            &HashMap::new(),
+        )
+    }
+
+    /// Composes a scene collection, recursively rendering nested scene sources.
+    #[must_use]
+    pub fn compose_collection_output_frame(
+        collection: &SceneCollection,
+        scene_id: &SceneId,
+        out_width: u32,
+        out_height: u32,
+        screen_frame: Option<&Arc<CapturedFrame>>,
+        webcam_frame: Option<&Arc<CapturedFrame>>,
+    ) -> Option<Arc<CapturedFrame>> {
+        Self::compose_collection_scene(
+            collection,
+            scene_id,
+            out_width,
+            out_height,
+            screen_frame,
+            webcam_frame,
+            &mut Vec::new(),
+        )
+    }
+
+    fn compose_collection_scene(
+        collection: &SceneCollection,
+        scene_id: &SceneId,
+        out_width: u32,
+        out_height: u32,
+        screen_frame: Option<&Arc<CapturedFrame>>,
+        webcam_frame: Option<&Arc<CapturedFrame>>,
+        visited: &mut Vec<SceneId>,
+    ) -> Option<Arc<CapturedFrame>> {
+        if visited.contains(scene_id) {
+            return None;
+        }
+        let scene = collection.get(scene_id)?;
+        visited.push(scene_id.clone());
+        let mut nested = HashMap::new();
+        for source in &scene.sources {
+            if let SourceKind::NestedScene {
+                scene_id: nested_id,
+            } = &source.kind
+                && let Some(frame) = Self::compose_collection_scene(
+                    collection,
+                    nested_id,
+                    out_width,
+                    out_height,
+                    screen_frame,
+                    webcam_frame,
+                    visited,
+                )
+            {
+                nested.insert(source.id.clone(), frame);
+            }
+        }
+        visited.pop();
+        Self::compose_output_frame_with_nested(
+            scene,
+            out_width,
+            out_height,
+            screen_frame,
+            webcam_frame,
+            &nested,
+        )
+    }
+
+    fn compose_output_frame_with_nested(
+        scene: &Scene,
+        out_width: u32,
+        out_height: u32,
+        screen_frame: Option<&Arc<CapturedFrame>>,
+        webcam_frame: Option<&Arc<CapturedFrame>>,
+        nested_frames: &HashMap<SourceId, Arc<CapturedFrame>>,
+    ) -> Option<Arc<CapturedFrame>> {
         if out_width == 0 || out_height == 0 {
             return None;
         }
@@ -188,7 +273,7 @@ impl PreviewRenderer {
             // Fall back to raw screen or webcam if active when no explicit sources are enabled.
             if let Some(frame) = screen_frame.or(webcam_frame) {
                 if frame.width == out_width && frame.height == out_height {
-                    return Some(Arc::clone(frame));
+                    return Some(apply_scene_filters(scene, Arc::clone(frame)));
                 }
                 let mut canvas = vec![0_u8; (out_width as usize) * (out_height as usize) * 4];
                 blit_scaled_rgba(
@@ -204,7 +289,8 @@ impl PreviewRenderer {
                     },
                     SourceCrop::default(),
                 );
-                return Some(
+                return Some(apply_scene_filters(
+                    scene,
                     CapturedFrame {
                         width: out_width,
                         height: out_height,
@@ -213,13 +299,14 @@ impl PreviewRenderer {
                         bytes: canvas,
                     }
                     .into_shared(),
-                );
+                ));
             }
             return None;
         }
 
         // Fast-path zero-copy share when a single full-canvas LiveCapture matches output size.
         if enabled_count == 1
+            && scene.filters.iter().all(|filter| !filter.enabled)
             && let Some(src) = scene.sources.iter().find(|s| s.enabled)
             && matches!(src.kind, SourceKind::LiveCapture)
             && src.transform == SourceTransform::default()
@@ -227,7 +314,7 @@ impl PreviewRenderer {
             && frame.width == out_width
             && frame.height == out_height
         {
-            return Some(Arc::clone(frame));
+            return Some(apply_scene_filters(scene, Arc::clone(frame)));
         }
 
         let layers = Self::compose_scene(scene, out_width as f32, out_height as f32);
@@ -268,10 +355,24 @@ impl PreviewRenderer {
                 SourceKind::ColorOverlay { color_hex } => {
                     fill_rect_rgba(&mut canvas, out_width, out_height, layer.bounds, color_hex);
                 }
+                SourceKind::NestedScene { .. } => {
+                    if let Some(frame) = nested_frames.get(&layer.source_id) {
+                        latest_ts = latest_ts.max(frame.timestamp_ns);
+                        blit_scaled_rgba(
+                            frame,
+                            &mut canvas,
+                            out_width,
+                            out_height,
+                            layer.bounds,
+                            layer.crop,
+                        );
+                    }
+                }
             }
         }
 
-        Some(
+        Some(apply_scene_filters(
+            scene,
             CapturedFrame {
                 width: out_width,
                 height: out_height,
@@ -280,8 +381,20 @@ impl PreviewRenderer {
                 bytes: canvas,
             }
             .into_shared(),
-        )
+        ))
     }
+}
+
+fn apply_scene_filters(scene: &Scene, frame: Arc<CapturedFrame>) -> Arc<CapturedFrame> {
+    if scene.filters.iter().all(|filter| !filter.enabled) {
+        return frame;
+    }
+
+    let mut filtered = (*frame).clone();
+    for filter in &scene.filters {
+        filter.apply_in_place(&mut filtered.bytes);
+    }
+    Arc::new(filtered)
 }
 
 fn resolve_transform(transform: &SourceTransform, preview_w: f32, preview_h: f32) -> Rect {

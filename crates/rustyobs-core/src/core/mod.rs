@@ -3,6 +3,7 @@
 pub mod hotkeys;
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,7 @@ pub use self::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyMap};
 pub use crate::audio::AudioFilterConfig;
 pub use crate::error::{Result, RustyObsError};
 use crate::scenes::{SceneTransition, SourceKind, SourceTransform};
+use crate::video::VideoFilterConfig;
 
 /// Strongly-typed identifier for a [`crate::scenes::Scene`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -155,6 +157,10 @@ pub enum AppCommand {
         scene_id: SceneId,
         transition: Option<SceneTransition>,
     },
+    SetSceneFilters {
+        scene_id: SceneId,
+        filters: Vec<VideoFilterConfig>,
+    },
     AddSource {
         scene_id: SceneId,
         name: String,
@@ -182,6 +188,11 @@ pub enum AppCommand {
         scene_id: SceneId,
         source_id: SourceId,
         locked: bool,
+    },
+    SetSourceFilePath {
+        scene_id: SceneId,
+        source_id: SourceId,
+        path: Option<PathBuf>,
     },
     SetSourceEnabled {
         scene_id: SceneId,
@@ -246,6 +257,10 @@ pub enum AppEvent {
         scene_id: SceneId,
         transition: Option<SceneTransition>,
     },
+    SceneFiltersChanged {
+        scene_id: SceneId,
+        filters: Vec<VideoFilterConfig>,
+    },
     SourceAdded {
         scene_id: SceneId,
         source_id: SourceId,
@@ -264,6 +279,11 @@ pub enum AppEvent {
         scene_id: SceneId,
         source_id: SourceId,
         locked: bool,
+    },
+    SourceFilePathChanged {
+        scene_id: SceneId,
+        source_id: SourceId,
+        path: Option<PathBuf>,
     },
     SourceEnabledChanged {
         scene_id: SceneId,

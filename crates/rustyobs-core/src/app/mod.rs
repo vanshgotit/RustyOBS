@@ -197,6 +197,10 @@ impl AppState {
                     transition,
                 }])
             }
+            AppCommand::SetSceneFilters { scene_id, filters } => {
+                self.scenes.set_scene_filters(&scene_id, filters.clone())?;
+                Ok(vec![AppEvent::SceneFiltersChanged { scene_id, filters }])
+            }
             AppCommand::AddSource { scene_id, name } => {
                 let (source_id, stored_name) = self.scenes.add_source(&scene_id, name)?;
                 Ok(vec![AppEvent::SourceAdded {
@@ -264,6 +268,19 @@ impl AppState {
                     scene_id,
                     source_id,
                     locked,
+                }])
+            }
+            AppCommand::SetSourceFilePath {
+                scene_id,
+                source_id,
+                path,
+            } => {
+                self.scenes
+                    .set_source_file_path(&scene_id, &source_id, path.clone())?;
+                Ok(vec![AppEvent::SourceFilePathChanged {
+                    scene_id,
+                    source_id,
+                    path,
                 }])
             }
             AppCommand::SetSourceEnabled {

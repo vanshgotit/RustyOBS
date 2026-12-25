@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{SceneId, SourceId};
 use crate::error::{Result, RustyObsError};
+use crate::video::VideoFilterConfig;
 
 /// Normalized (`0.0..=0.45`) edge crop fractions applied to a source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -175,6 +176,9 @@ pub enum SourceKind {
     ColorOverlay {
         color_hex: u32,
     },
+    NestedScene {
+        scene_id: SceneId,
+    },
 }
 
 /// A visual or audio source belonging to a [`Scene`].
@@ -187,7 +191,19 @@ pub struct Source {
     #[serde(default)]
     pub locked: bool,
     pub kind: SourceKind,
+    /// Optional media path, retained for import and missing-file recovery.
+    #[serde(default)]
+    pub file_path: Option<PathBuf>,
     pub transform: SourceTransform,
+}
+
+/// File-backed source reference whose path no longer resolves on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSourceFile {
+    pub scene_id: SceneId,
+    pub source_id: SourceId,
+    pub source_name: String,
+    pub path: PathBuf,
 }
 
 impl Source {
@@ -200,6 +216,7 @@ impl Source {
             enabled: true,
             locked: false,
             kind: SourceKind::LiveCapture,
+            file_path: None,
             transform: SourceTransform::default(),
         }
     }
@@ -218,6 +235,7 @@ impl Source {
             enabled: true,
             locked: false,
             kind,
+            file_path: None,
             transform: transform.clamped(),
         }
     }
@@ -231,6 +249,8 @@ pub struct Scene {
     pub sources: Vec<Source>,
     #[serde(default)]
     pub transition_override: Option<SceneTransition>,
+    #[serde(default)]
+    pub filters: Vec<VideoFilterConfig>,
 }
 
 impl Scene {
@@ -242,6 +262,7 @@ impl Scene {
             name: name.into(),
             sources: Vec::new(),
             transition_override: None,
+            filters: Vec::new(),
         }
     }
 }
@@ -359,6 +380,7 @@ impl SceneCollection {
                 enabled: src.enabled,
                 locked: src.locked,
                 kind: src.kind,
+                file_path: src.file_path,
                 transform: src.transform,
             });
         }
@@ -368,6 +390,7 @@ impl SceneCollection {
             name: new_name.clone(),
             sources: duplicated_sources,
             transition_override: original.transition_override,
+            filters: original.filters,
         });
         Ok((new_id, new_name))
     }
@@ -380,6 +403,18 @@ impl SceneCollection {
             .iter()
             .position(|s| &s.id == scene_id)
             .ok_or_else(|| RustyObsError::SceneNotFound(scene_id.to_string()))?;
+
+        if self.scenes.iter().any(|scene| {
+            scene.id != *scene_id
+                && scene.sources.iter().any(|source| {
+                    matches!(&source.kind, SourceKind::NestedScene { scene_id: nested_id }
+                        if nested_id == scene_id)
+                })
+        }) {
+            return Err(RustyObsError::InvalidConfiguration(format!(
+                "cannot delete scene {scene_id} while another scene references it"
+            )));
+        }
 
         if self.scenes.len() == 1 {
             return Err(RustyObsError::InvalidConfiguration(
@@ -435,6 +470,16 @@ impl SceneCollection {
         Ok(())
     }
 
+    /// Replaces the ordered video filters applied after a scene is composited.
+    pub fn set_scene_filters(
+        &mut self,
+        scene_id: &SceneId,
+        filters: Vec<VideoFilterConfig>,
+    ) -> Result<()> {
+        self.scene_mut(scene_id)?.filters = filters;
+        Ok(())
+    }
+
     /// Returns the effective transition for `scene_id` (override if set, otherwise global).
     #[must_use]
     pub fn effective_transition(&self, scene_id: &SceneId) -> SceneTransition {
@@ -466,6 +511,12 @@ impl SceneCollection {
         transform: SourceTransform,
     ) -> Result<(SourceId, String)> {
         let trimmed = validate_name(&name.into(), "source name")?;
+        if let SourceKind::NestedScene {
+            scene_id: nested_id,
+        } = &kind
+        {
+            self.validate_nested_scene_reference(scene_id, nested_id)?;
+        }
         let id = SourceId::new(format!("source-{}", self.next_source_seq));
         let scene = self.scene_mut(scene_id)?;
         scene.sources.push(Source::with_kind_and_transform(
@@ -529,6 +580,73 @@ impl SceneCollection {
     ) -> Result<()> {
         self.source_mut(scene_id, source_id)?.locked = locked;
         Ok(())
+    }
+
+    /// Associates a file path with a source for import and recovery workflows.
+    pub fn set_source_file_path(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        path: Option<PathBuf>,
+    ) -> Result<()> {
+        self.source_mut(scene_id, source_id)?.file_path = path;
+        Ok(())
+    }
+
+    /// Lists file-backed sources whose configured path is missing or not a regular file.
+    #[must_use]
+    pub fn missing_source_files(&self) -> Vec<MissingSourceFile> {
+        self.scenes
+            .iter()
+            .flat_map(|scene| {
+                scene.sources.iter().filter_map(move |source| {
+                    let path = source.file_path.as_ref()?;
+                    (!path.is_file()).then(|| MissingSourceFile {
+                        scene_id: scene.id.clone(),
+                        source_id: source.id.clone(),
+                        source_name: source.name.clone(),
+                        path: path.clone(),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    /// Searches directories for a file with the same basename as a missing source path.
+    #[must_use]
+    pub fn search_for_missing_source_file(
+        &self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        roots: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let path = self
+            .get(scene_id)?
+            .sources
+            .iter()
+            .find(|s| &s.id == source_id)?
+            .file_path
+            .as_ref()?;
+        let file_name = path.file_name()?;
+        let mut pending = roots.to_vec();
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_file() && entry_path.file_name() == Some(file_name) {
+                    return Some(entry_path);
+                }
+                if kind.is_dir() {
+                    pending.push(entry_path);
+                }
+            }
+        }
+        None
     }
 
     /// Enables or disables a source in the specified scene.
@@ -596,6 +714,7 @@ impl SceneCollection {
         if parsed.active_scene().is_none() {
             parsed.active_scene_id = parsed.scenes.first().map(|s| s.id.clone());
         }
+        parsed.validate_scene_references()?;
         Ok(parsed)
     }
 
@@ -650,6 +769,57 @@ impl SceneCollection {
             .iter_mut()
             .find(|source| &source.id == source_id)
             .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))
+    }
+
+    fn validate_nested_scene_reference(
+        &self,
+        parent_id: &SceneId,
+        nested_id: &SceneId,
+    ) -> Result<()> {
+        if self.get(parent_id).is_none() {
+            return Err(RustyObsError::SceneNotFound(parent_id.to_string()));
+        }
+        if self.get(nested_id).is_none() {
+            return Err(RustyObsError::SceneNotFound(nested_id.to_string()));
+        }
+        if parent_id == nested_id || self.scene_reaches(nested_id, parent_id, &mut Vec::new()) {
+            return Err(RustyObsError::InvalidConfiguration(
+                "nested scenes cannot create a cycle".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn scene_reaches(
+        &self,
+        current_id: &SceneId,
+        target_id: &SceneId,
+        visited: &mut Vec<SceneId>,
+    ) -> bool {
+        if current_id == target_id {
+            return true;
+        }
+        if visited.contains(current_id) {
+            return false;
+        }
+        visited.push(current_id.clone());
+        self.get(current_id).is_some_and(|scene| {
+            scene.sources.iter().any(|source| {
+                matches!(&source.kind, SourceKind::NestedScene { scene_id }
+                    if self.scene_reaches(scene_id, target_id, visited))
+            })
+        })
+    }
+
+    fn validate_scene_references(&self) -> Result<()> {
+        for scene in &self.scenes {
+            for source in &scene.sources {
+                if let SourceKind::NestedScene { scene_id } = &source.kind {
+                    self.validate_nested_scene_reference(&scene.id, scene_id)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
