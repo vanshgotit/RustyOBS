@@ -12,6 +12,7 @@ mod theme;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
     ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
@@ -109,6 +110,7 @@ pub(crate) struct StudioView {
     show_properties: bool,
     show_settings: bool,
     studio_mode: bool,
+    scene_grid_mode: bool,
     theme_variant: theme::ThemeVariant,
     copied_transform: Option<SourceTransform>,
     status_message: String,
@@ -189,6 +191,7 @@ impl StudioView {
             show_properties: false,
             show_settings: false,
             studio_mode: false,
+            scene_grid_mode: false,
             theme_variant: theme::ThemeVariant::Yami,
             copied_transform: None,
             status_message,
@@ -667,6 +670,18 @@ impl StudioView {
         ))
     }
 
+    fn selected_source_locked(&self) -> bool {
+        self.state
+            .scenes
+            .active_scene()
+            .and_then(|scene| {
+                self.selected_source_id
+                    .as_ref()
+                    .and_then(|id| scene.sources.iter().find(|source| &source.id == id))
+            })
+            .is_some_and(|source| source.locked)
+    }
+
     fn apply_transform_op(&mut self, op: TransformOp, cx: &mut Context<Self>) {
         let Some(scene) = self.state.scenes.active_scene() else {
             return;
@@ -677,6 +692,15 @@ impl StudioView {
         let Some(source) = scene.sources.iter().find(|s| s.id == source_id) else {
             return;
         };
+        if source.locked {
+            self.show_toast(
+                "Source is locked",
+                "Unlock it from the Sources toolbar to edit its transform.",
+                false,
+                cx,
+            );
+            return;
+        }
 
         let mut next = source.transform;
         match op {
@@ -1011,6 +1035,7 @@ impl StudioView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .when(self.scene_grid_mode, |el| el.w(px(110.0)).h(px(44.0)))
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(3.0))
@@ -1147,6 +1172,16 @@ impl StudioView {
                     }
                 },
                 cx,
+            ))
+            .child(action_button(
+                "scene-view-mode",
+                if self.scene_grid_mode { "List" } else { "Grid" },
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    this.scene_grid_mode = !this.scene_grid_mode;
+                    cx.notify();
+                },
+                cx,
             ));
 
         dock_shell("Scenes", None)
@@ -1154,7 +1189,8 @@ impl StudioView {
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .when(self.scene_grid_mode, |el| el.flex_row().flex_wrap())
+                    .when(!self.scene_grid_mode, |el| el.flex_col())
                     .flex_1()
                     .m(px(4.0))
                     .p(px(4.0))
@@ -1168,6 +1204,7 @@ impl StudioView {
 
     /// Left sidebar bottom dock: Sources (OBS style with eye icon)
     fn render_sources_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_locked = self.selected_source_locked();
         let body = if let Some(scene) = self.state.scenes.active_scene() {
             if scene.sources.is_empty() {
                 div()
@@ -1378,6 +1415,69 @@ impl StudioView {
                                 source_id,
                             },
                             "Removed source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-duplicate",
+                "⧉",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
+                        this.dispatch(
+                            AppCommand::DuplicateSource {
+                                scene_id,
+                                source_id,
+                            },
+                            "Duplicated source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-rename",
+                "✎",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
+                        let name = RENAME_PRESETS[this.rename_cursor % RENAME_PRESETS.len()];
+                        this.rename_cursor += 1;
+                        this.dispatch(
+                            AppCommand::RenameSource {
+                                scene_id,
+                                source_id,
+                                name: name.to_owned(),
+                            },
+                            "Renamed source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-lock",
+                if selected_locked { "🔓" } else { "🔒" },
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
+                        let locked = !this.selected_source_locked();
+                        this.dispatch(
+                            AppCommand::SetSourceLocked {
+                                scene_id,
+                                source_id,
+                                locked,
+                            },
+                            if locked {
+                                "Locked source"
+                            } else {
+                                "Unlocked source"
+                            },
                             cx,
                         );
                     }
@@ -2139,6 +2239,40 @@ impl StudioView {
                 |this, cx| {
                     this.theme_variant = this.theme_variant.next();
                     this.status_message = format!("Theme: {}", this.theme_variant.label());
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(action_button(
+                "drawer-base-resolution",
+                &format!(
+                    "Base: {}x{}",
+                    self.state.config.canvas_width, self.state.config.canvas_height
+                ),
+                theme::BG_BUTTON,
+                |this, cx| {
+                    let next = if (
+                        this.state.config.canvas_width,
+                        this.state.config.canvas_height,
+                    ) == (1920, 1080)
+                    {
+                        (1280, 720)
+                    } else if (
+                        this.state.config.canvas_width,
+                        this.state.config.canvas_height,
+                    ) == (1280, 720)
+                    {
+                        (1080, 1920)
+                    } else {
+                        (1920, 1080)
+                    };
+                    this.state.config.canvas_width = next.0;
+                    this.state.config.canvas_height = next.1;
+                    this.recording_dimensions = next;
+                    this.stream_config.width = next.0;
+                    this.stream_config.height = next.1;
+                    this.persist_workspace();
+                    this.status_message = format!("Base resolution: {}x{}", next.0, next.1);
                     cx.notify();
                 },
                 cx,

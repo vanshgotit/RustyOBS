@@ -309,14 +309,14 @@ Recording and streaming come after the capture pipeline is stable.
 
 Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](OBS-features.csv):
 
-- **Done:** 41 features
+- **Done:** 45 features
 - **Partial:** 20 features
-- **To do:** 174 features
+- **To do:** 170 features
 
 | Area | Implemented (`Done`) | Partial (`Partial`) | Pending (`To do`) |
 |---|---|---|---|
-| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, TOML import/export, per-scene transition override | — | Grid mode, nested scenes, scene filters, OBS/Streamlabs/XSplit importers, missing-file finder |
-| **Sources & Transform** | Add/remove sources, show/hide, color overlay, edge crop, up/down/top/bottom reorder, position/size/rotation/aspect/center edit, copy/paste/reset transform | — | Source lock, groups, multi-select, drag/resize handles in preview, flip, blend modes, Browser/Text/Media/Image sources |
+| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override | — | Nested scenes, scene filters, OBS/Streamlabs/XSplit importers, missing-file finder |
+| **Sources & Transform** | Add/remove/rename/duplicate/lock sources, show/hide, color overlay, edge crop, up/down/top/bottom reorder, position/size/rotation/aspect/center edit, copy/paste/reset transform | — | Groups, multi-select, drag/resize handles in preview, flip, blend modes, Browser/Text/Media/Image sources |
 | **Preview & Studio Mode** | Live composed preview, Studio Mode (dual Preview/Program) | — | T-bar, zoom/pan, snapping guides, undo/redo |
 | **Transitions** | Cut, Fade, directional Slide & Swipe (Left/Right/Up/Down), Zoom | Transition list add/remove/preview | Fade to Color, Luma Wipe, Stinger |
 | **Capture & Video Devices** | Display capture, Window capture, cursor show/hide toggle | PipeWire/X11 Linux backends, FFmpeg webcam (`avfoundation`/`dshow`/`v4l2`) | macOS app/Syphon capture, Windows Game/DXGI/WGC selector, DeckLink/AJA |

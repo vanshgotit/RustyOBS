@@ -183,6 +183,9 @@ pub struct Source {
     pub id: SourceId,
     pub name: String,
     pub enabled: bool,
+    /// Prevents accidental changes to this source in editing workflows.
+    #[serde(default)]
+    pub locked: bool,
     pub kind: SourceKind,
     pub transform: SourceTransform,
 }
@@ -195,6 +198,7 @@ impl Source {
             id,
             name: name.into(),
             enabled: true,
+            locked: false,
             kind: SourceKind::LiveCapture,
             transform: SourceTransform::default(),
         }
@@ -212,6 +216,7 @@ impl Source {
             id,
             name: name.into(),
             enabled: true,
+            locked: false,
             kind,
             transform: transform.clamped(),
         }
@@ -352,6 +357,7 @@ impl SceneCollection {
                 id: src_id,
                 name: src.name,
                 enabled: src.enabled,
+                locked: src.locked,
                 kind: src.kind,
                 transform: src.transform,
             });
@@ -484,6 +490,47 @@ impl SceneCollection {
         Ok(())
     }
 
+    /// Renames an existing source.
+    pub fn rename_source(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        name: impl Into<String>,
+    ) -> Result<String> {
+        let name = validate_name(&name.into(), "source name")?;
+        let source = self.source_mut(scene_id, source_id)?;
+        source.name = name.clone();
+        Ok(name)
+    }
+
+    /// Duplicates a source, preserving its settings while assigning a fresh identifier.
+    pub fn duplicate_source(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+    ) -> Result<(SourceId, String)> {
+        let original = self.source_mut(scene_id, source_id)?.clone();
+        let new_id = SourceId::new(format!("source-{}", self.next_source_seq));
+        self.next_source_seq += 1;
+        let name = format!("{} (Copy)", original.name);
+        let mut duplicate = original;
+        duplicate.id = new_id.clone();
+        duplicate.name = name.clone();
+        self.scene_mut(scene_id)?.sources.push(duplicate);
+        Ok((new_id, name))
+    }
+
+    /// Sets whether a source is locked against editing operations.
+    pub fn set_source_locked(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        locked: bool,
+    ) -> Result<()> {
+        self.source_mut(scene_id, source_id)?.locked = locked;
+        Ok(())
+    }
+
     /// Enables or disables a source in the specified scene.
     pub fn set_source_enabled(
         &mut self,
@@ -491,13 +538,7 @@ impl SceneCollection {
         source_id: &SourceId,
         enabled: bool,
     ) -> Result<()> {
-        let scene = self.scene_mut(scene_id)?;
-        let source = scene
-            .sources
-            .iter_mut()
-            .find(|s| &s.id == source_id)
-            .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
-        source.enabled = enabled;
+        self.source_mut(scene_id, source_id)?.enabled = enabled;
         Ok(())
     }
 
@@ -508,12 +549,12 @@ impl SceneCollection {
         source_id: &SourceId,
         transform: SourceTransform,
     ) -> Result<SourceTransform> {
-        let scene = self.scene_mut(scene_id)?;
-        let source = scene
-            .sources
-            .iter_mut()
-            .find(|s| &s.id == source_id)
-            .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
+        let source = self.source_mut(scene_id, source_id)?;
+        if source.locked {
+            return Err(RustyObsError::InvalidStateTransition(format!(
+                "cannot change transform of locked source {source_id}"
+            )));
+        }
         let clamped = transform.clamped();
         source.transform = clamped;
         Ok(clamped)
@@ -601,6 +642,14 @@ impl SceneCollection {
             .iter_mut()
             .find(|s| &s.id == scene_id)
             .ok_or_else(|| RustyObsError::SceneNotFound(scene_id.to_string()))
+    }
+
+    fn source_mut(&mut self, scene_id: &SceneId, source_id: &SourceId) -> Result<&mut Source> {
+        self.scene_mut(scene_id)?
+            .sources
+            .iter_mut()
+            .find(|source| &source.id == source_id)
+            .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))
     }
 }
 

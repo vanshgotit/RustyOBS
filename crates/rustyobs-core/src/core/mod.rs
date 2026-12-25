@@ -169,6 +169,20 @@ pub enum AppCommand {
         scene_id: SceneId,
         source_id: SourceId,
     },
+    RenameSource {
+        scene_id: SceneId,
+        source_id: SourceId,
+        name: String,
+    },
+    DuplicateSource {
+        scene_id: SceneId,
+        source_id: SourceId,
+    },
+    SetSourceLocked {
+        scene_id: SceneId,
+        source_id: SourceId,
+        locked: bool,
+    },
     SetSourceEnabled {
         scene_id: SceneId,
         source_id: SourceId,
@@ -240,6 +254,16 @@ pub enum AppEvent {
     SourceRemoved {
         scene_id: SceneId,
         source_id: SourceId,
+    },
+    SourceRenamed {
+        scene_id: SceneId,
+        source_id: SourceId,
+        name: String,
+    },
+    SourceLockedChanged {
+        scene_id: SceneId,
+        source_id: SourceId,
+        locked: bool,
     },
     SourceEnabledChanged {
         scene_id: SceneId,

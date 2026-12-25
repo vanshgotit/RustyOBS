@@ -230,6 +230,42 @@ impl AppState {
                     source_id,
                 }])
             }
+            AppCommand::RenameSource {
+                scene_id,
+                source_id,
+                name,
+            } => {
+                let name = self.scenes.rename_source(&scene_id, &source_id, name)?;
+                Ok(vec![AppEvent::SourceRenamed {
+                    scene_id,
+                    source_id,
+                    name,
+                }])
+            }
+            AppCommand::DuplicateSource {
+                scene_id,
+                source_id,
+            } => {
+                let (new_id, name) = self.scenes.duplicate_source(&scene_id, &source_id)?;
+                Ok(vec![AppEvent::SourceAdded {
+                    scene_id,
+                    source_id: new_id,
+                    name,
+                }])
+            }
+            AppCommand::SetSourceLocked {
+                scene_id,
+                source_id,
+                locked,
+            } => {
+                self.scenes
+                    .set_source_locked(&scene_id, &source_id, locked)?;
+                Ok(vec![AppEvent::SourceLockedChanged {
+                    scene_id,
+                    source_id,
+                    locked,
+                }])
+            }
             AppCommand::SetSourceEnabled {
                 scene_id,
                 source_id,
