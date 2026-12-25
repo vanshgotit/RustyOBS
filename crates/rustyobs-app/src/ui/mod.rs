@@ -478,6 +478,11 @@ impl StudioView {
                         }
                     }
 
+                    while let Some(err_msg) = view.webcam_backend.try_recv_error() {
+                        view.status_message = err_msg;
+                        should_notify = true;
+                    }
+
                     let mut frame_updated = false;
                     if let Some(raw_frame) = view.capture_backend.try_recv_frame() {
                         let width = raw_frame.width;
@@ -1227,6 +1232,9 @@ impl StudioView {
                         if this.state.capture_state != CaptureState::Active {
                             this.start_capture_session(cx);
                         }
+                        if this.state.recording_state != RecordingState::Recording {
+                            this.toggle_recording(cx);
+                        }
                     }
                 },
                 cx,
@@ -1262,6 +1270,9 @@ impl StudioView {
                             cx,
                         );
                         this.start_webcam_if_needed(&device_id, cx);
+                        if this.state.recording_state != RecordingState::Recording {
+                            this.toggle_recording(cx);
+                        }
                     }
                 },
                 cx,
@@ -1293,6 +1304,9 @@ impl StudioView {
                             "Added overlay layer",
                             cx,
                         );
+                        if this.state.recording_state != RecordingState::Recording {
+                            this.toggle_recording(cx);
+                        }
                     }
                 },
                 cx,
@@ -1385,7 +1399,7 @@ impl StudioView {
     }
 
     /// Center-right main preview canvas + OBS-style zoom/scale bar
-    fn render_preview_stage(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preview_stage(&self, window: &Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let active_scene = self.state.scenes.active_scene();
         let viewport = window.viewport_size();
         let avail_w = (f32::from(viewport.width) - 310.0).max(320.0);
@@ -1523,7 +1537,6 @@ impl StudioView {
 
         let zoom_pct =
             ((stage_rect.width / (self.state.config.canvas_width as f32)) * 100.0).round() as u32;
-        let capture_active = self.state.capture_state == CaptureState::Active;
 
         div()
             .flex()
@@ -1548,21 +1561,6 @@ impl StudioView {
                     .child(format!(
                         "{zoom_pct}%  ·  Scaled ({}x{})",
                         self.state.config.canvas_width, self.state.config.canvas_height
-                    ))
-                    .child(action_button(
-                        "preview-cap-toggle",
-                        if capture_active {
-                            "● Capture Live (Click to Stop)"
-                        } else {
-                            "Start Screen Capture"
-                        },
-                        if capture_active {
-                            theme::STATUS_LIVE
-                        } else {
-                            theme::BG_BUTTON
-                        },
-                        |this, cx| this.toggle_capture(cx),
-                        cx,
                     )),
             )
     }
