@@ -2159,7 +2159,13 @@ impl StudioView {
             viewport_rect.height * self.preview_zoom,
         );
 
-        let transition = self.state.scenes.transition;
+        let transition = self.state.scenes.transition.clone();
+        let transition_has_overlay = matches!(
+            transition.kind,
+            rustyobs_core::TransitionKind::FadeToColor
+                | rustyobs_core::TransitionKind::LumaWipe
+                | rustyobs_core::TransitionKind::Stinger
+        );
         let progress = match self.transition_started_at {
             Some(started) if transition.duration_ms > 0 => {
                 (started.elapsed().as_millis() as f32 / transition.duration_ms as f32).min(1.0)
@@ -2170,38 +2176,40 @@ impl StudioView {
 
         let layers = active_scene
             .map(|scene| {
-                PreviewRenderer::compose_transition(
+                PreviewRenderer::compose_transition_settings(
                     scene,
                     stage_rect.width,
                     stage_rect.height,
-                    transition.kind,
+                    &transition,
                     progress,
                 )
             })
             .unwrap_or_default();
 
-        let composite_required = active_scene.is_some_and(|scene| {
-            scene.filters.iter().any(|filter| filter.enabled)
-                || scene.sources.iter().any(|source| {
-                    matches!(
-                        source.kind,
-                        SourceKind::NestedScene { .. } | SourceKind::ImageFile { .. }
-                    ) || source.transform.flip_horizontal
-                        || source.transform.flip_vertical
-                        || source.blend_mode != BlendMode::Normal
-                })
-        });
-        let composite_preview = self.composed_preview_image.as_ref().filter(|_| {
-            active_scene.is_some_and(|scene| {
+        let composite_required = !transition_has_overlay
+            && active_scene.is_some_and(|scene| {
                 scene.filters.iter().any(|filter| filter.enabled)
                     || scene.sources.iter().any(|source| {
-                        matches!(source.kind, SourceKind::NestedScene { .. })
-                            || matches!(source.kind, SourceKind::ImageFile { .. })
-                            || source.transform.flip_horizontal
+                        matches!(
+                            source.kind,
+                            SourceKind::NestedScene { .. } | SourceKind::ImageFile { .. }
+                        ) || source.transform.flip_horizontal
                             || source.transform.flip_vertical
                             || source.blend_mode != BlendMode::Normal
                     })
-            })
+            });
+        let composite_preview = self.composed_preview_image.as_ref().filter(|_| {
+            !transition_has_overlay
+                && active_scene.is_some_and(|scene| {
+                    scene.filters.iter().any(|filter| filter.enabled)
+                        || scene.sources.iter().any(|source| {
+                            matches!(source.kind, SourceKind::NestedScene { .. })
+                                || matches!(source.kind, SourceKind::ImageFile { .. })
+                                || source.transform.flip_horizontal
+                                || source.transform.flip_vertical
+                                || source.blend_mode != BlendMode::Normal
+                        })
+                })
         });
         let fallback_preview = if composite_required && composite_preview.is_none() {
             active_scene
@@ -2468,14 +2476,20 @@ impl StudioView {
                             .child(text);
                     }
                     SourceKind::ImageFile { path } => {
-                        layer_box = layer_box
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .bg(rgb(theme::BG_DOCK))
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!("Image: {}", path.display()));
+                        if let Some(render_image) = load_render_image(&path) {
+                            layer_box = layer_box.child(
+                                img(render_image).size_full().object_fit(ObjectFit::Contain),
+                            );
+                        } else {
+                            layer_box = layer_box
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(theme::BG_DOCK))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(format!("Missing image: {}", path.display()));
+                        }
                     }
                     SourceKind::MediaFile { path } => {
                         layer_box = layer_box
@@ -3029,7 +3043,8 @@ impl StudioView {
     }
 
     fn render_targets_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut chips: Vec<AnyElement> = Vec::with_capacity(self.displays.len() + 4);
+        let mut chips: Vec<AnyElement> =
+            Vec::with_capacity(self.displays.len() + self.windows.len());
 
         for (idx, d) in self.displays.iter().enumerate() {
             let target = CaptureTarget::Display { display_id: d.id };
@@ -3058,11 +3073,19 @@ impl StudioView {
             );
         }
 
-        for (idx, w) in self.windows.iter().take(4).enumerate() {
+        for (idx, w) in self.windows.iter().enumerate() {
             let target = CaptureTarget::Window { window_id: w.id };
             let is_selected = self.selected_target.as_ref() == Some(&target);
-            let short_title: String = w.title.chars().take(18).collect();
-            let label = format!("Win: {short_title}");
+            let short_title: String = w.title.chars().take(22).collect();
+            let short_app: String = w.app_name.chars().take(12).collect();
+            let label = format!(
+                "{} · {short_title}",
+                if short_app.is_empty() {
+                    "Window"
+                } else {
+                    &short_app
+                }
+            );
             chips.push(
                 action_button(
                     ("target-window", idx),
@@ -3622,7 +3645,7 @@ impl StudioView {
 
     /// Bottom dock 2: Scene Transitions (OBS style)
     fn render_transitions_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let transition = self.state.scenes.transition;
+        let transition = self.state.scenes.transition.clone();
 
         dock_shell("Scene Transitions", None)
             .w(px(270.0))
@@ -3652,6 +3675,7 @@ impl StudioView {
                                 let next = SceneTransition {
                                     kind: this.state.scenes.transition.kind.next(),
                                     duration_ms: this.state.scenes.transition.duration_ms,
+                                    ..this.state.scenes.transition.clone()
                                 };
                                 this.dispatch(
                                     AppCommand::SetTransition { transition: next },
@@ -3715,6 +3739,7 @@ impl StudioView {
                                                     .duration_ms
                                                     .saturating_sub(50)
                                                     .max(50),
+                                                ..this.state.scenes.transition.clone()
                                             };
                                             this.dispatch(
                                                 AppCommand::SetTransition { transition: next },
@@ -3738,6 +3763,7 @@ impl StudioView {
                                                     .duration_ms
                                                     + 50)
                                                     .min(2000),
+                                                ..this.state.scenes.transition.clone()
                                             };
                                             this.dispatch(
                                                 AppCommand::SetTransition { transition: next },
@@ -3845,7 +3871,7 @@ impl StudioView {
                             .state
                             .scenes
                             .active_scene()
-                            .and_then(|s| s.transition_override)
+                            .and_then(|s| s.transition_override.clone())
                         {
                             Some(ov) => format!("Scene Override: {}", ov.kind.label()),
                             None => "Scene Override: Global".to_owned(),
@@ -3854,7 +3880,7 @@ impl StudioView {
                             .state
                             .scenes
                             .active_scene()
-                            .and_then(|s| s.transition_override)
+                            .and_then(|s| s.transition_override.clone())
                             .is_some()
                         {
                             theme::OBS_BLUE_SELECTED
@@ -3864,8 +3890,8 @@ impl StudioView {
                         |this, cx| {
                             if let Some(scene) = this.state.scenes.active_scene() {
                                 let scene_id = scene.id.clone();
-                                let next_ov = match scene.transition_override {
-                                    None => Some(this.state.scenes.transition),
+                                let next_ov = match scene.transition_override.clone() {
+                                    None => Some(this.state.scenes.transition.clone()),
                                     Some(ov) => {
                                         let next_kind = ov.kind.next();
                                         if next_kind == rustyobs_core::TransitionKind::Cut {
@@ -3874,6 +3900,7 @@ impl StudioView {
                                             Some(SceneTransition {
                                                 kind: next_kind,
                                                 duration_ms: ov.duration_ms,
+                                                ..ov
                                             })
                                         }
                                     }
@@ -4071,6 +4098,13 @@ fn snap_transform_axis(position: f32, size: f32, targets: &[(f32, f32)]) -> (f32
         }
     }
     closest.map_or((0.0, None), |(correction, guide)| (correction, Some(guide)))
+}
+
+fn load_render_image(path: &std::path::Path) -> Option<Arc<RenderImage>> {
+    let rgba = image::open(path).ok()?.into_rgba8();
+    Some(Arc::new(RenderImage::new(smallvec![image::Frame::new(
+        rgba
+    )])))
 }
 
 fn format_hms(total_secs: u64) -> String {

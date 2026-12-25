@@ -117,6 +117,9 @@ pub enum TransitionKind {
     SwipeUp,
     SwipeDown,
     Zoom,
+    FadeToColor,
+    LumaWipe,
+    Stinger,
 }
 
 /// Pixel blend operation used when compositing a source over earlier layers.
@@ -163,6 +166,9 @@ impl TransitionKind {
             Self::SwipeUp => "Swipe Up",
             Self::SwipeDown => "Swipe Down",
             Self::Zoom => "Zoom",
+            Self::FadeToColor => "Fade to Color",
+            Self::LumaWipe => "Luma Wipe",
+            Self::Stinger => "Stinger",
         }
     }
 
@@ -180,16 +186,47 @@ impl TransitionKind {
             Self::SwipeRight => Self::SwipeUp,
             Self::SwipeUp => Self::SwipeDown,
             Self::SwipeDown => Self::Zoom,
-            Self::Zoom => Self::Cut,
+            Self::Zoom => Self::FadeToColor,
+            Self::FadeToColor => Self::LumaWipe,
+            Self::LumaWipe => Self::Stinger,
+            Self::Stinger => Self::Cut,
         }
     }
 }
 
 /// Active transition settings used when switching scenes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneTransition {
     pub kind: TransitionKind,
     pub duration_ms: u32,
+    #[serde(default = "default_transition_color")]
+    pub color_hex: u32,
+    #[serde(default = "default_transition_peak")]
+    pub peak_percent: u8,
+    #[serde(default)]
+    pub luma_mask_path: Option<PathBuf>,
+    #[serde(default)]
+    pub luma_softness: f32,
+    #[serde(default)]
+    pub luma_invert: bool,
+    #[serde(default)]
+    pub stinger_video_path: Option<PathBuf>,
+    #[serde(default)]
+    pub stinger_audio_path: Option<PathBuf>,
+    #[serde(default = "default_stinger_point")]
+    pub stinger_point_percent: u8,
+    #[serde(default)]
+    pub stinger_audio_fade_ms: u32,
+}
+
+const fn default_transition_color() -> u32 {
+    0x000000
+}
+const fn default_transition_peak() -> u8 {
+    50
+}
+const fn default_stinger_point() -> u8 {
+    50
 }
 
 impl Default for SceneTransition {
@@ -197,6 +234,15 @@ impl Default for SceneTransition {
         Self {
             kind: TransitionKind::Fade,
             duration_ms: 250,
+            color_hex: default_transition_color(),
+            peak_percent: default_transition_peak(),
+            luma_mask_path: None,
+            luma_softness: 0.1,
+            luma_invert: false,
+            stinger_video_path: None,
+            stinger_audio_path: None,
+            stinger_point_percent: default_stinger_point(),
+            stinger_audio_fade_ms: 0,
         }
     }
 }
@@ -549,8 +595,8 @@ impl SceneCollection {
     #[must_use]
     pub fn effective_transition(&self, scene_id: &SceneId) -> SceneTransition {
         self.get(scene_id)
-            .and_then(|s| s.transition_override)
-            .unwrap_or(self.transition)
+            .and_then(|s| s.transition_override.clone())
+            .unwrap_or_else(|| self.transition.clone())
     }
 
     /// Adds a new live-capture source to the specified scene.

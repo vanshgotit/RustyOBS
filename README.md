@@ -42,17 +42,19 @@ The goal is a fast, understandable studio that can grow without turning its core
 
 ### Media machinery
 
-- Screen/window capture through `xcap`, with display/window discovery and frame delivery.
+- Screen/window capture through `xcap`, with display discovery and a target picker that lists every discovered window by app and title. The active capture backend is selected by `xcap` for the platform; there is no user-selectable DXGI/WGC mode yet.
 - Webcam discovery and capture integration.
 - Microphone and system-audio capture through `cpal`, audio metering, volume/mute, buffering, resampling, and basic DSP filters.
 - FFmpeg-backed local recording and RTMP streaming paths, with A/V clocking, reconnect handling, and recording recovery.
 - Hardware encoder discovery/fallback paths, profiles, hotkeys, plugin isolation, and TOML persistence.
 - Image-file and bitmap text sources in the renderer.
+- macOS display/window capture uses the platform capture path provided by `xcap`; Syphon client capture, dedicated Windows Game Capture, and DeckLink/AJA input are not implemented.
 
 ### Still cooking 🔥
 
 - **Browser sources:** the source model and UI entry exist; embedded web rendering is not wired up yet.
 - **Media sources:** the source model and UI entry exist; video playback and audio routing are not wired up yet.
+- **Specialized capture:** Syphon, dedicated Game Capture/backend selection, and DeckLink/AJA require separate integrations and remain pending.
 - **Importers:** OBS, Streamlabs, and XSplit project import is not implemented yet.
 - **Missing-file finder:** path-recovery primitives exist; a full user-facing scan-and-relink workflow remains to be finished.
 - **Cross-platform hardware QA:** Windows and Linux builds are covered by CI, but capture/audio/encoder behavior still needs hands-on validation on real machines.

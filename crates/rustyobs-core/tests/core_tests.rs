@@ -615,6 +615,34 @@ fn phase_6_crop_duplication_transitions_and_persistence() {
     assert!((layers[0].bounds.height - 300.0).abs() < 0.1);
     assert!((layers[0].opacity - 0.5).abs() < 1e-6);
 
+    let fade_to_color =
+        PreviewRenderer::compose_transition(scene, 1000.0, 500.0, TransitionKind::FadeToColor, 0.5);
+    assert_eq!(fade_to_color.len(), 2);
+    assert!(matches!(
+        fade_to_color.last().map(|layer| &layer.kind),
+        Some(SourceKind::ColorOverlay { color_hex: 0 })
+    ));
+    assert!((fade_to_color[1].opacity - 1.0).abs() < f32::EPSILON);
+
+    let luma_wipe =
+        PreviewRenderer::compose_transition(scene, 1000.0, 500.0, TransitionKind::LumaWipe, 0.5);
+    assert!(luma_wipe.len() > 1);
+    assert!(
+        luma_wipe
+            .iter()
+            .skip(1)
+            .all(|layer| matches!(layer.kind, SourceKind::ColorOverlay { color_hex: 0 }))
+    );
+
+    let stinger =
+        PreviewRenderer::compose_transition(scene, 1000.0, 500.0, TransitionKind::Stinger, 0.5);
+    assert!(matches!(
+        stinger.last().map(|layer| &layer.kind),
+        Some(SourceKind::ColorOverlay {
+            color_hex: 0x3478f6
+        })
+    ));
+
     // Duplicate scene & set transition.
     let dup_events = state
         .apply(AppCommand::DuplicateScene {
@@ -629,6 +657,7 @@ fn phase_6_crop_duplication_transitions_and_persistence() {
             transition: SceneTransition {
                 kind: TransitionKind::SlideLeft,
                 duration_ms: 300,
+                ..SceneTransition::default()
             },
         })
         .unwrap();
@@ -884,11 +913,12 @@ fn phase_10_partial_features_parity() {
     let custom_tr = SceneTransition {
         kind: TransitionKind::SwipeLeft,
         duration_ms: 400,
+        ..SceneTransition::default()
     };
     state
         .apply(AppCommand::SetSceneTransitionOverride {
             scene_id: scene_b.clone(),
-            transition: Some(custom_tr),
+            transition: Some(custom_tr.clone()),
         })
         .unwrap();
     assert_eq!(

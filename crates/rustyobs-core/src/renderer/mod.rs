@@ -12,7 +12,8 @@ use std::time::SystemTime;
 
 use crate::core::{SceneId, SourceId};
 use crate::scenes::{
-    BlendMode, Scene, SceneCollection, SourceCrop, SourceKind, SourceTransform, TransitionKind,
+    BlendMode, Scene, SceneCollection, SceneTransition, SourceCrop, SourceKind, SourceTransform,
+    TransitionKind,
 };
 use crate::video::{CapturedFrame, PixelFormat};
 
@@ -147,6 +148,27 @@ impl PreviewRenderer {
         kind: TransitionKind,
         progress: f32,
     ) -> Vec<CompositorLayer> {
+        Self::compose_transition_settings(
+            scene,
+            preview_w,
+            preview_h,
+            &SceneTransition {
+                kind,
+                ..SceneTransition::default()
+            },
+            progress,
+        )
+    }
+
+    #[must_use]
+    pub fn compose_transition_settings(
+        scene: &Scene,
+        preview_w: f32,
+        preview_h: f32,
+        settings: &SceneTransition,
+        progress: f32,
+    ) -> Vec<CompositorLayer> {
+        let kind = settings.kind;
         let t = progress.clamp(0.0, 1.0);
         let mut layers = Self::compose_scene(scene, preview_w, preview_h);
 
@@ -192,6 +214,94 @@ impl PreviewRenderer {
                     layer.bounds.y = cy - layer.bounds.height * 0.5;
                     layer.opacity = t;
                 }
+            }
+            TransitionKind::FadeToColor => {
+                let peak = (settings.peak_percent.clamp(1, 99) as f32) / 100.0;
+                let color_opacity = if t <= peak {
+                    t / peak
+                } else {
+                    (1.0 - t) / (1.0 - peak)
+                }
+                .clamp(0.0, 1.0);
+                layers.push(transition_overlay(
+                    "fade-to-color",
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: preview_w,
+                        height: preview_h,
+                    },
+                    settings.color_hex,
+                    color_opacity,
+                    layers.len(),
+                ));
+            }
+            TransitionKind::LumaWipe => {
+                const COLUMNS: usize = 12;
+                const ROWS: usize = 8;
+                let mask = settings
+                    .luma_mask_path
+                    .as_ref()
+                    .and_then(|path| image::open(path).ok())
+                    .map(|image| image.to_luma8());
+                for row in 0..ROWS {
+                    for column in 0..COLUMNS {
+                        let luminance = mask.as_ref().map_or_else(
+                            || ((column * 37 + row * 61 + column * row * 13) % 101) as f32 / 100.0,
+                            |mask| {
+                                let x = (column * mask.width() as usize / COLUMNS)
+                                    .min(mask.width().saturating_sub(1) as usize)
+                                    as u32;
+                                let y = (row * mask.height() as usize / ROWS)
+                                    .min(mask.height().saturating_sub(1) as usize)
+                                    as u32;
+                                f32::from(mask.get_pixel(x, y).0[0]) / 255.0
+                            },
+                        );
+                        let luminance = if settings.luma_invert {
+                            1.0 - luminance
+                        } else {
+                            luminance
+                        };
+                        let softness = settings.luma_softness.clamp(0.0, 1.0).max(0.01);
+                        let cover = ((luminance - t) / softness + 0.5).clamp(0.0, 1.0);
+                        if cover > 0.0 {
+                            let tile_x = column as f32 * preview_w / COLUMNS as f32;
+                            let tile_y = row as f32 * preview_h / ROWS as f32;
+                            layers.push(transition_overlay(
+                                "luma-wipe",
+                                Rect {
+                                    x: tile_x,
+                                    y: tile_y,
+                                    width: preview_w / COLUMNS as f32 + 1.0,
+                                    height: preview_h / ROWS as f32 + 1.0,
+                                },
+                                settings.color_hex,
+                                cover,
+                                layers.len(),
+                            ));
+                        }
+                    }
+                }
+            }
+            TransitionKind::Stinger => {
+                let band_width = preview_w * 0.32;
+                let mut overlay = transition_overlay(
+                    "stinger",
+                    Rect {
+                        x: (t * 1.4 - 0.2) * preview_w,
+                        y: 0.0,
+                        width: band_width,
+                        height: preview_h,
+                    },
+                    0x3478F6,
+                    1.0,
+                    layers.len(),
+                );
+                if let Some(path) = &settings.stinger_video_path {
+                    overlay.kind = SourceKind::ImageFile { path: path.clone() };
+                }
+                layers.push(overlay);
             }
         }
 
@@ -442,6 +552,28 @@ impl PreviewRenderer {
             }
             .into_shared(),
         ))
+    }
+}
+
+fn transition_overlay(
+    name: &str,
+    bounds: Rect,
+    color_hex: u32,
+    opacity: f32,
+    z_index: usize,
+) -> CompositorLayer {
+    CompositorLayer {
+        source_id: SourceId::new(format!("__transition-{name}-{z_index}")),
+        name: String::new(),
+        kind: SourceKind::ColorOverlay { color_hex },
+        z_index,
+        bounds,
+        crop: SourceCrop::default(),
+        opacity,
+        preserve_aspect: false,
+        flip_horizontal: false,
+        flip_vertical: false,
+        blend_mode: BlendMode::Normal,
     }
 }
 

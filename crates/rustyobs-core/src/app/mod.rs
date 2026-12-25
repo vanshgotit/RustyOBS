@@ -183,7 +183,7 @@ impl AppState {
                 }])
             }
             AppCommand::SetTransition { transition } => {
-                self.scenes.transition = transition;
+                self.scenes.transition = transition.clone();
                 Ok(vec![AppEvent::TransitionChanged { transition }])
             }
             AppCommand::SetSceneTransitionOverride {
@@ -191,7 +191,7 @@ impl AppState {
                 transition,
             } => {
                 self.scenes
-                    .set_scene_transition_override(&scene_id, transition)?;
+                    .set_scene_transition_override(&scene_id, transition.clone())?;
                 Ok(vec![AppEvent::SceneTransitionOverrideChanged {
                     scene_id,
                     transition,
