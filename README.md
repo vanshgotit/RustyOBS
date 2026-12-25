@@ -1,150 +1,157 @@
-# RustyOBS
-
-**A native streaming and recording studio, built with Rust.**
-
-An open-source effort to build a modern, high-performance desktop streaming and recording application with a native Rust architecture — no Electron.
-
-- **Native desktop UI:** [GPUI](https://gpui.rs/) (Metal on macOS, DirectX on Windows, Vulkan on Linux)
-- **Decoupled media core:** `rustyobs-core` has zero UI framework dependencies
-- **License:** [MIT](LICENSE)
-- **Status:** Active development (`v0.1.0` — Phases 0–10 implemented; verified on macOS, cross-platform CI for Windows & Linux, seeking hardware QA on Windows & Linux)
-
-> Independent project. Not affiliated with, endorsed by, or sponsored by OBS Studio or its contributors.
-
----
-
-## Implemented vs. Open Verification
-
-We separate **implemented** features from **open hardware/release verification** so contributors and users know the exact state of the codebase.
-
-### Implemented (`v0.1.0`)
-
-- **Studio UI (`crates/rustyobs-app`):** Dark-themed GPUI desktop window with toolbar, profile/encoder selectors, aspect-locked preview canvas, Scenes panel (create, duplicate, delete, rename, switch, reorder, transitions), Sources panel (capture, overlay, webcam, visibility, reorder, position/size/crop transforms), Audio Mixer, Controls, Status Bar, and Help/Onboarding banner.
-- **Screen, Window & Webcam Capture (`crates/rustyobs-core::capture`):** Cross-platform capture via `xcap` (ScreenCaptureKit on macOS, Windows Graphics Capture / DXGI on Windows, PipeWire / XDG Desktop Portal & X11 on Linux) with bounded latest-frame queues, resolution-change tracking, webcam discovery (`avfoundation` / `dshow` / `v4l2`), and `VirtualCameraSink`.
-- **Live Preview & Compositing (`crates/rustyobs-core::renderer`):** Multi-source layer composition, edge cropping, aspect-ratio fitting, and animated transitions (`Cut`, `Fade`, `SlideLeft`, `SlideRight`, `Zoom`).
-- **Audio Capture, DSP & Metering (`crates/rustyobs-core::audio`):** Cross-platform microphone and loopback/monitor capture via `cpal` (Core Audio, WASAPI, ALSA/PipeWire), lock-free peak metering, ring buffer, linear resampling, per-bus volume/mute, and real-time DSP filters (noise gate, gain, soft compressor).
-- **Local Recording (`crates/rustyobs-core::encoder`):** FFmpeg-backed H.264/HEVC + AAC recording to MKV and fragmented MP4, shared `MediaClock` A/V sync, atomic `.part` finalization, startup crash recovery, and bounded in-memory `ReplayBuffer`.
-- **RTMP Live Streaming (`crates/rustyobs-core::streaming`):** FFmpeg FLV/RTMP output with redacted `SecretKey`, bitrate controls, automatic reconnect loop, live stats, and graceful shutdown.
-- **Hardware Acceleration (`crates/rustyobs-core::encoder::hw`):** OS hardware encoder discovery & fallback (`VideoToolbox` on macOS, `NVENC`/`AMF`/`QSV` on Windows, `VA-API`/`NVENC` on Linux, `libx264`/`libx265` fallback), `Arc<CapturedFrame>` zero-copy fan-out, and `pipeline_bench` benchmarks.
-- **Advanced & Release Infrastructure:** Studio `ProfileManager`, TOML scene/config persistence, configurable `HotkeyMap`, panic-isolated `PluginHost` (`catch_unwind` quarantine), sanitized local crash-report hook, multi-OS packaging scripts (`packaging/`), and tag-triggered release workflow (`.github/workflows/release.yml`).
-
-### Open Verification Items
-
-- Verify live display/window capture, WASAPI/PipeWire audio, RTMP streaming, and hardware encoders (`NVENC`/`AMF`/`QSV`/`VA-API`) on physical Windows and Linux machines.
-- Configure maintainer Developer ID (macOS) and Authenticode (Windows) signing secrets for notarized/signed public binary releases.
-
----
-
-## Repository Structure
+# rustyOBS
 
 ```text
-RustyOBS/
-├── .github/
-│   ├── ISSUE_TEMPLATE/
-│   │   ├── bug_report.yml
-│   │   └── feature_request.yml
-│   ├── workflows/
-│   │   ├── ci.yml               # macOS, Ubuntu, and Windows format/clippy/test/build
-│   │   └── release.yml          # Tag-triggered cross-platform release packaging
-│   ├── CODEOWNERS
-│   └── PULL_REQUEST_TEMPLATE.md
-├── crates/
-│   ├── rustyobs-core/           # Platform-independent core, capture, audio, renderer, encoder, streaming, plugins
-│   │   ├── benches/
-│   │   ├── src/
-│   │   └── tests/
-│   └── rustyobs-app/            # Native GPUI desktop application & Studio UI
-│       └── src/
-├── docs/
-│   ├── CRASH_REPORTING.md
-│   ├── ONBOARDING.md
-│   └── RELEASE.md
-├── packaging/
-│   ├── linux/
-│   ├── macos/
-│   └── windows/
-├── ARCHITECTURE.md
-├── CHANGELOG.md
-├── CODE_OF_CONDUCT.md
-├── CONTRIBUTING.md
-├── LICENSE
-├── PHASES.md
-├── SECURITY.md
-├── TESTING.md
-├── Cargo.toml
-└── Cargo.lock
+██████╗ ██╗   ██╗███████╗████████╗██╗   ██╗ ██████╗ ██████╗ ███████╗
+██╔══██╗██║   ██║██╔════╝╚══██╔══╝╚██╗ ██╔╝██╔═══██╗██╔══██╗██╔════╝
+██████╔╝██║   ██║███████╗   ██║    ╚████╔╝ ██║   ██║██████╔╝███████╗
+██╔══██╗██║   ██║╚════██║   ██║     ╚██╔╝  ██║   ██║██╔══██╗╚════██║
+██║  ██║╚██████╔╝███████║   ██║      ██║   ╚██████╔╝██║  ██║███████║
+╚═╝  ╚═╝ ╚═════╝ ╚══════╝   ╚═╝      ╚═╝    ╚═════╝ ╚═╝  ╚═╝╚══════╝
 ```
 
+### 🎛️ The Rust-built broadcast cockpit with the knobs still exposed.
+
+**Scenes. Sources. Capture. Audio. Recording. Streaming.** One native desktop studio, with a media core that doesn't need the UI to do its job.
+
+> ⚡ This project is actively evolving. Some source types and platform paths are still under construction; see [What's live](#whats-live) before you wire it into a show.
+
+<p align="center">
+  <b>🦀 Rust</b> &nbsp;·&nbsp; <b>🪟 Native GPUI</b> &nbsp;·&nbsp; <b>🎥 FFmpeg pipeline</b> &nbsp;·&nbsp; <b>🧰 MIT licensed</b>
+</p>
+
 ---
 
-## Technology Stack
+## 🚨 What is this thing?
 
-| Component | Technology |
+RustyOBS is an open-source attempt to build a capable streaming and recording studio in Rust. It has a native GPUI desktop shell, a separate `rustyobs-core` crate, and a growing collection of capture, composition, audio, recording, and streaming systems.
+
+The goal is a fast, understandable studio that can grow without turning its core into a UI-shaped knot. The current reality is a working foundation with meaningful features and some very visible TODOs. That's the fun part: there is real machinery here, and plenty left to build.
+
+**Independent project.** RustyOBS is not affiliated with, endorsed by, or sponsored by OBS Studio or its contributors.
+
+## 🎬 What's live
+
+### The studio floor
+
+- Native dark-themed desktop UI with preview, scenes, sources, audio mixer, controls, and status.
+- Scene creation, rename, duplicate, reorder, delete, switching, and transitions.
+- Source visibility, reorder, transform, crop, grouping, and multi-selection.
+- Preview interaction: drag sources to move; grab the corner handle to resize. Shift-drag also resizes.
+- Horizontal/vertical flip and blend modes for composited sources.
+- Nested scenes and scene filters in the composition model.
+
+### Media machinery
+
+- Screen/window capture through `xcap`, with display/window discovery and frame delivery.
+- Webcam discovery and capture integration.
+- Microphone and system-audio capture through `cpal`, audio metering, volume/mute, buffering, resampling, and basic DSP filters.
+- FFmpeg-backed local recording and RTMP streaming paths, with A/V clocking, reconnect handling, and recording recovery.
+- Hardware encoder discovery/fallback paths, profiles, hotkeys, plugin isolation, and TOML persistence.
+- Image-file and bitmap text sources in the renderer.
+
+### Still cooking 🔥
+
+- **Browser sources:** the source model and UI entry exist; embedded web rendering is not wired up yet.
+- **Media sources:** the source model and UI entry exist; video playback and audio routing are not wired up yet.
+- **Importers:** OBS, Streamlabs, and XSplit project import is not implemented yet.
+- **Missing-file finder:** path-recovery primitives exist; a full user-facing scan-and-relink workflow remains to be finished.
+- **Cross-platform hardware QA:** Windows and Linux builds are covered by CI, but capture/audio/encoder behavior still needs hands-on validation on real machines.
+
+Check [PHASES.md](PHASES.md) for the longer runway and [OBS-features.csv](OBS-features.csv) for the feature-by-feature ledger.
+
+## 🧭 A quick cockpit map
+
+```text
+┌───────────────────────┐       ┌──────────────────────────────────────┐
+│ SCENES                │       │                                      │
+│  ├─ Main              │       │          LIVE PREVIEW                 │
+│  ├─ Intermission      │       │    drag · resize · compose            │
+│  └─ Outro             │       │                                      │
+│ SOURCES               │       ├──────────────────────────────────────┤
+│  ├─ Capture           │       │ AUDIO MIXER     TRANSITIONS  CONTROL │
+│  ├─ Image             │       └──────────────────────────────────────┘
+│  └─ Text              │
+└───────────────────────┘
+```
+
+## 🧱 Under the hood
+
+```text
+crates/
+├── rustyobs-app/    Native GPUI application and studio interface
+└── rustyobs-core/   State, scenes, capture, audio, renderer, encoder, streaming
+```
+
+The app depends on the core; the core does not depend on the UI framework. That boundary is deliberate: media behavior and domain logic should stay testable without booting a window.
+
+| Layer | Main ingredients |
 |---|---|
-| Language | Rust (Edition 2024, MSRV 1.85) |
-| Desktop UI | GPUI (`0.3.0`) |
-| Graphics | Metal (macOS), DirectX (Windows), Vulkan (Linux) via GPUI |
-| Screen Capture | `xcap` (ScreenCaptureKit / WGC & DXGI / PipeWire & X11) |
-| Audio Capture | `cpal` (Core Audio / WASAPI / ALSA & PipeWire) |
-| Encoding / Streaming | FFmpeg CLI (`VideoToolbox` / `NVENC` / `AMF` / `QSV` / `VA-API` / `libx264` / `libx265` + `aac`) |
-| Configuration | Serde + TOML |
-| Logging | `tracing` + `tracing-subscriber` |
+| Language | Rust, Edition 2024 (MSRV 1.85) |
+| Desktop | GPUI 0.3 |
+| Capture | `xcap`, `cpal` |
+| Encode/stream | FFmpeg CLI, platform encoders when available |
+| State/config | Serde + TOML |
+| Diagnostics | `tracing` + `tracing-subscriber` |
 
----
+## 🚀 Boot it up
 
-## Getting Started
+### Before launch
 
-### Prerequisites
-
-- **All platforms:** [Rust](https://rustup.rs/) (`1.85+`), Cargo, and `ffmpeg` in `PATH` (for recording and RTMP streaming)
-- **macOS:** Xcode Command Line Tools (`xcode-select --install`). Full `Xcode.app` is optional because the default `runtime-shaders` feature compiles Metal shaders at startup.
-- **Windows:** Visual Studio Build Tools (MSVC toolchain) and Windows SDK
-- **Linux:** C/C++ toolchain (`clang`, `pkg-config`) and system libraries:
-  ```bash
-  sudo apt-get install -y \
-    pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev \
-    libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-    libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-    libvulkan-dev libssl-dev
-  ```
-
-### Build, Run, Benchmark & Test
+- Rust 1.85+ and Cargo
+- FFmpeg on `PATH` for recording and RTMP streaming
+- macOS: Xcode Command Line Tools
+- Windows: MSVC Build Tools and Windows SDK
+- Linux: C/C++ toolchain and the system libraries below
 
 ```bash
-# Build the workspace
-cargo build --workspace
-
-# Run the desktop application (debug)
-cargo run -p rustyobs-app
-
-# Run the optimized release build (recommended for live capture/recording)
-cargo run --release -p rustyobs-app
-
-# Optional: set stream key via environment variable before launching
-RUSTYOBS_STREAM_KEY="your-stream-key" cargo run --release -p rustyobs-app
-
-# Run all unit and integration tests
-cargo test --workspace --all-targets
-
-# Run pipeline microbenchmarks
-cargo bench -p rustyobs-core
-
-# Check formatting and lints (enforced in CI)
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+sudo apt-get install -y \
+  pkg-config clang libclang-dev libasound2-dev libpipewire-0.3-dev \
+  libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libvulkan-dev libssl-dev
 ```
 
-See [docs/ONBOARDING.md](docs/ONBOARDING.md) for OS permissions setup and first-run instructions.
+### Launch sequence
 
----
+```bash
+# Build every crate
+cargo build --workspace
 
-## Contributing
+# Fire up the desktop app
+cargo run -p rustyobs-app
 
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening an issue or pull request.
+# Release build for a more realistic media workload
+cargo run --release -p rustyobs-app
 
-- Check [PHASES.md](PHASES.md) for the roadmap and [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries.
-- Report bugs or request features using the [GitHub Issue Templates](https://github.com/vanshgotit/RustyOBS/issues/new/choose).
+# Optional: supply a stream key without putting it in config
+RUSTYOBS_STREAM_KEY="your-stream-key" cargo run --release -p rustyobs-app
+```
 
-## License
+First run and OS permission notes live in [docs/ONBOARDING.md](docs/ONBOARDING.md).
 
-RustyOBS is licensed under the [MIT License](LICENSE).
+## 🧪 Check the machinery
+
+```bash
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo bench -p rustyobs-core
+```
+
+CI builds, lints, and tests on macOS, Windows, and Linux. Hardware capture and media behavior still deserve real-device testing on each platform.
+
+## 🧑‍🔧 Want to help build the control room?
+
+Issues, bug reports, and pull requests are welcome. Start with:
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — how to make a change
+- [ARCHITECTURE.md](ARCHITECTURE.md) — where the systems live
+- [PHASES.md](PHASES.md) — current roadmap
+- [docs/ONBOARDING.md](docs/ONBOARDING.md) — setup and first run
+- [GitHub issues](https://github.com/vanshgotit/RustyOBS/issues/new/choose) — bugs and feature requests
+
+Bring a feature, a test, a weird platform bug, or a better idea for how this cockpit should work. Please read the [Code of Conduct](CODE_OF_CONDUCT.md) first.
+
+## 📜 License
+
+MIT. See [LICENSE](LICENSE).
