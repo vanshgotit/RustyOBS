@@ -5,6 +5,8 @@ This document defines the development roadmap for rustyOBS.
 
 The project will be developed incrementally. Each phase must produce a working, testable application before moving to the next phase.
 
+> **Verification Note:** Checked (`[x]`) items in Phases 0–5 reflect implemented code and automated tests verified on **macOS**. Windows and Linux backends are compiled and linted in CI, while live hardware capture, audio, and recording on Windows and Linux still require community/device verification.
+
 ---
 
 # Phase 0 — Project Foundation

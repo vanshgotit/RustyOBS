@@ -44,7 +44,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            clang \
+            libclang-dev \
             libasound2-dev \
+            libpipewire-0.3-dev \
             libfontconfig1-dev \
             libwayland-dev \
             libxkbcommon-dev \

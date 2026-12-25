@@ -257,17 +257,15 @@ fn create_monitor_recorder(
 ) -> Result<(xcap::VideoRecorder, xcap::FrameReceiver)> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        let mut opts = xcap::VideoRecorderOptions::default()
+        let opts = xcap::VideoRecorderOptions::default()
             .fps(config.target_fps)
             .captures_cursor(config.show_cursor)
             .excludes_own_windows(true)
             .channel_capacity(1);
 
         #[cfg(target_os = "macos")]
-        {
-            // Logical output lets ScreenCaptureKit downscale Retina displays in the compositor.
-            opts = opts.output_size(xcap::OutputSize::Logical);
-        }
+        // Logical output lets ScreenCaptureKit downscale Retina displays in the compositor.
+        let opts = opts.output_size(xcap::OutputSize::Logical);
 
         monitor
             .video_recorder_with_options(opts)
