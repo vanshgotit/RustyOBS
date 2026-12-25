@@ -39,7 +39,7 @@ pub use crate::encoder::{
 pub use crate::error::{Result, RustyObsError};
 pub use crate::plugins::{PluginCapability, PluginHost, PluginManifest, RustyObsPlugin};
 pub use crate::scenes::{
-    MissingSourceFile, Scene, SceneCollection, SceneTransition, Source, SourceCrop, SourceKind,
-    SourceTransform, TransitionKind, default_scenes_path,
+    BlendMode, MissingSourceFile, Scene, SceneCollection, SceneTransition, Source, SourceCrop,
+    SourceKind, SourceTransform, TransitionKind, default_scenes_path,
 };
 pub use crate::streaming::{FfmpegStreamer, SecretKey, StreamConfig, StreamStats};

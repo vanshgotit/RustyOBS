@@ -283,6 +283,40 @@ impl AppState {
                     path,
                 }])
             }
+            AppCommand::GroupSources {
+                scene_id,
+                source_ids,
+            } => {
+                let group_id = self.scenes.group_sources(&scene_id, &source_ids)?;
+                Ok(vec![AppEvent::SourcesGrouped {
+                    scene_id,
+                    group_id,
+                    source_ids,
+                }])
+            }
+            AppCommand::UngroupSources {
+                scene_id,
+                source_ids,
+            } => {
+                self.scenes.ungroup_sources(&scene_id, &source_ids)?;
+                Ok(vec![AppEvent::SourcesUngrouped {
+                    scene_id,
+                    source_ids,
+                }])
+            }
+            AppCommand::SetSourceBlendMode {
+                scene_id,
+                source_id,
+                blend_mode,
+            } => {
+                self.scenes
+                    .set_source_blend_mode(&scene_id, &source_id, blend_mode)?;
+                Ok(vec![AppEvent::SourceBlendModeChanged {
+                    scene_id,
+                    source_id,
+                    blend_mode,
+                }])
+            }
             AppCommand::SetSourceEnabled {
                 scene_id,
                 source_id,

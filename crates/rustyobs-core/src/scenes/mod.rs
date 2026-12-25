@@ -53,6 +53,10 @@ pub struct SourceTransform {
     pub crop: SourceCrop,
     #[serde(default)]
     pub rotation_deg: f32,
+    #[serde(default)]
+    pub flip_horizontal: bool,
+    #[serde(default)]
+    pub flip_vertical: bool,
 }
 
 impl Default for SourceTransform {
@@ -65,6 +69,8 @@ impl Default for SourceTransform {
             preserve_aspect: true,
             crop: SourceCrop::default(),
             rotation_deg: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
         }
     }
 }
@@ -90,6 +96,8 @@ impl SourceTransform {
             preserve_aspect: self.preserve_aspect,
             crop: self.crop.clamped(),
             rotation_deg,
+            flip_horizontal: self.flip_horizontal,
+            flip_vertical: self.flip_vertical,
         }
     }
 }
@@ -109,6 +117,34 @@ pub enum TransitionKind {
     SwipeUp,
     SwipeDown,
     Zoom,
+}
+
+/// Pixel blend operation used when compositing a source over earlier layers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Subtract,
+    Screen,
+    Multiply,
+    Lighten,
+    Darken,
+}
+
+impl BlendMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Add,
+            Self::Add => Self::Subtract,
+            Self::Subtract => Self::Screen,
+            Self::Screen => Self::Multiply,
+            Self::Multiply => Self::Lighten,
+            Self::Lighten => Self::Darken,
+            Self::Darken => Self::Normal,
+        }
+    }
 }
 
 impl TransitionKind {
@@ -179,6 +215,21 @@ pub enum SourceKind {
     NestedScene {
         scene_id: SceneId,
     },
+    Text {
+        text: String,
+        color_hex: u32,
+    },
+    ImageFile {
+        path: PathBuf,
+    },
+    MediaFile {
+        path: PathBuf,
+    },
+    Browser {
+        url: String,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// A visual or audio source belonging to a [`Scene`].
@@ -191,6 +242,10 @@ pub struct Source {
     #[serde(default)]
     pub locked: bool,
     pub kind: SourceKind,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub group_id: Option<String>,
     /// Optional media path, retained for import and missing-file recovery.
     #[serde(default)]
     pub file_path: Option<PathBuf>,
@@ -216,6 +271,8 @@ impl Source {
             enabled: true,
             locked: false,
             kind: SourceKind::LiveCapture,
+            blend_mode: BlendMode::Normal,
+            group_id: None,
             file_path: None,
             transform: SourceTransform::default(),
         }
@@ -229,13 +286,19 @@ impl Source {
         kind: SourceKind,
         transform: SourceTransform,
     ) -> Self {
+        let file_path = match &kind {
+            SourceKind::ImageFile { path } | SourceKind::MediaFile { path } => Some(path.clone()),
+            _ => None,
+        };
         Self {
             id,
             name: name.into(),
             enabled: true,
             locked: false,
             kind,
-            file_path: None,
+            blend_mode: BlendMode::Normal,
+            group_id: None,
+            file_path,
             transform: transform.clamped(),
         }
     }
@@ -380,6 +443,8 @@ impl SceneCollection {
                 enabled: src.enabled,
                 locked: src.locked,
                 kind: src.kind,
+                blend_mode: src.blend_mode,
+                group_id: src.group_id,
                 file_path: src.file_path,
                 transform: src.transform,
             });
@@ -579,6 +644,75 @@ impl SceneCollection {
         locked: bool,
     ) -> Result<()> {
         self.source_mut(scene_id, source_id)?.locked = locked;
+        Ok(())
+    }
+
+    /// Groups two or more sources so selection and transform operations can treat them together.
+    pub fn group_sources(&mut self, scene_id: &SceneId, source_ids: &[SourceId]) -> Result<String> {
+        if source_ids.len() < 2 {
+            return Err(RustyObsError::InvalidConfiguration(
+                "select at least two sources to group".to_owned(),
+            ));
+        }
+        let scene = self.scene_mut(scene_id)?;
+        let mut indices = Vec::with_capacity(source_ids.len());
+        for source_id in source_ids {
+            let index = scene
+                .sources
+                .iter()
+                .position(|source| &source.id == source_id)
+                .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+        }
+        if indices.len() < 2 {
+            return Err(RustyObsError::InvalidConfiguration(
+                "select at least two distinct sources to group".to_owned(),
+            ));
+        }
+        let group_id = format!("group-{}", source_ids[0]);
+        for index in indices {
+            scene.sources[index].group_id = Some(group_id.clone());
+        }
+        Ok(group_id)
+    }
+
+    /// Removes grouping metadata from selected sources.
+    pub fn ungroup_sources(&mut self, scene_id: &SceneId, source_ids: &[SourceId]) -> Result<()> {
+        let scene = self.scene_mut(scene_id)?;
+        let mut groups = Vec::new();
+        for source_id in source_ids {
+            let source = scene
+                .sources
+                .iter()
+                .find(|source| &source.id == source_id)
+                .ok_or_else(|| RustyObsError::SourceNotFound(source_id.to_string()))?;
+            if let Some(group_id) = &source.group_id {
+                groups.push(group_id.clone());
+            }
+        }
+        for source in &mut scene.sources {
+            if source_ids.contains(&source.id)
+                || source
+                    .group_id
+                    .as_ref()
+                    .is_some_and(|group| groups.contains(group))
+            {
+                source.group_id = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the source blend mode.
+    pub fn set_source_blend_mode(
+        &mut self,
+        scene_id: &SceneId,
+        source_id: &SourceId,
+        blend_mode: BlendMode,
+    ) -> Result<()> {
+        self.source_mut(scene_id, source_id)?.blend_mode = blend_mode;
         Ok(())
     }
 

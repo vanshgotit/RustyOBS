@@ -20,9 +20,9 @@ use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::streaming::{SecretKey, StreamConfig};
 use rustyobs_core::video::{CapturedFrame, PixelFormat, VideoFilterConfig, VideoFrame};
 use rustyobs_core::{
-    AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, CaptureState, RecordingState,
-    RustyObsError, SceneCollection, SceneId, SceneTransition, SourceCrop, SourceId, SourceKind,
-    SourceTransform, StreamingState, TransitionKind,
+    AppCommand, AppConfig, AppEvent, AppState, AudioChannelId, BlendMode, CaptureState,
+    RecordingState, RustyObsError, SceneCollection, SceneId, SceneTransition, SourceCrop, SourceId,
+    SourceKind, SourceTransform, StreamingState, TransitionKind,
 };
 
 #[test]
@@ -953,4 +953,348 @@ fn phase_10_partial_features_parity() {
     let parsed = AppConfig::from_toml_str(&toml_str).unwrap();
     assert!(!parsed.show_cursor);
     assert_eq!(parsed.recording_dir, cfg.recording_dir);
+}
+
+#[test]
+fn source_groups_nested_scenes_flips_blends_filters_and_file_recovery() {
+    fn add_source(
+        state: &mut AppState,
+        scene_id: &SceneId,
+        name: &str,
+        kind: SourceKind,
+    ) -> SourceId {
+        match state
+            .apply(AppCommand::AddOverlaySource {
+                scene_id: scene_id.clone(),
+                name: name.to_owned(),
+                kind,
+                transform: SourceTransform::default(),
+            })
+            .unwrap()
+            .first()
+            .unwrap()
+        {
+            AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    let mut state = AppState::default();
+    let parent_id = state.scenes.active_scene_id().unwrap().clone();
+    let child_id = match state
+        .apply(AppCommand::CreateScene {
+            name: "Child".to_owned(),
+        })
+        .unwrap()
+        .first()
+        .unwrap()
+    {
+        AppEvent::SceneCreated { scene_id, .. } => scene_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+
+    let child_overlay = add_source(
+        &mut state,
+        &child_id,
+        "Child fill",
+        SourceKind::ColorOverlay {
+            color_hex: 0x204060,
+        },
+    );
+    let nested_id = add_source(
+        &mut state,
+        &parent_id,
+        "Nested child",
+        SourceKind::NestedScene {
+            scene_id: child_id.clone(),
+        },
+    );
+    assert!(matches!(
+        state.apply(AppCommand::AddOverlaySource {
+            scene_id: child_id.clone(),
+            name: "Cycle".to_owned(),
+            kind: SourceKind::NestedScene {
+                scene_id: parent_id.clone(),
+            },
+            transform: SourceTransform::default(),
+        }),
+        Err(RustyObsError::InvalidConfiguration(_))
+    ));
+
+    let nested_frame = PreviewRenderer::compose_collection_output_frame(
+        &state.scenes,
+        &parent_id,
+        2,
+        2,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(&nested_frame.bytes[0..4], &[0x20, 0x40, 0x60, 255]);
+
+    let sibling_a = add_source(
+        &mut state,
+        &parent_id,
+        "A",
+        SourceKind::ColorOverlay {
+            color_hex: 0x112233,
+        },
+    );
+    let sibling_b = add_source(
+        &mut state,
+        &parent_id,
+        "B",
+        SourceKind::ColorOverlay {
+            color_hex: 0x445566,
+        },
+    );
+    state
+        .apply(AppCommand::GroupSources {
+            scene_id: parent_id.clone(),
+            source_ids: vec![sibling_a.clone(), sibling_b.clone()],
+        })
+        .unwrap();
+    let parent = state.scenes.get(&parent_id).unwrap();
+    let group_a = parent
+        .sources
+        .iter()
+        .find(|s| s.id == sibling_a)
+        .unwrap()
+        .group_id
+        .clone();
+    let group_b = parent
+        .sources
+        .iter()
+        .find(|s| s.id == sibling_b)
+        .unwrap()
+        .group_id
+        .clone();
+    assert!(group_a.is_some());
+    assert_eq!(group_a, group_b);
+    state
+        .apply(AppCommand::UngroupSources {
+            scene_id: parent_id.clone(),
+            source_ids: vec![sibling_a.clone()],
+        })
+        .unwrap();
+    assert!(
+        state
+            .scenes
+            .get(&parent_id)
+            .unwrap()
+            .sources
+            .iter()
+            .filter(|source| source.id == sibling_a || source.id == sibling_b)
+            .all(|source| source.group_id.is_none())
+    );
+
+    state
+        .apply(AppCommand::SetSceneFilters {
+            scene_id: parent_id.clone(),
+            filters: vec![VideoFilterConfig {
+                enabled: true,
+                brightness: 0.1,
+                ..VideoFilterConfig::default()
+            }],
+        })
+        .unwrap();
+    assert!(state.scenes.get(&parent_id).unwrap().filters[0].enabled);
+    let filtered = PreviewRenderer::compose_collection_output_frame(
+        &state.scenes,
+        &parent_id,
+        2,
+        2,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(filtered.bytes[0] > 0x44);
+    assert!(
+        state
+            .scenes
+            .get(&child_id)
+            .unwrap()
+            .sources
+            .iter()
+            .any(|s| s.id == child_overlay)
+    );
+    assert!(
+        state
+            .scenes
+            .get(&parent_id)
+            .unwrap()
+            .sources
+            .iter()
+            .any(|s| s.id == nested_id)
+    );
+
+    let temp_root = std::env::temp_dir().join(format!("rustyobs-feature-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let located_file = temp_root.join("missing-source.png");
+    std::fs::write(&located_file, b"fixture").unwrap();
+    let image_source = add_source(
+        &mut state,
+        &parent_id,
+        "Missing image",
+        SourceKind::ImageFile {
+            path: temp_root.join("old-location/missing-source.png"),
+        },
+    );
+    state
+        .scenes
+        .set_source_file_path(
+            &parent_id,
+            &image_source,
+            Some(temp_root.join("old-location/missing-source.png")),
+        )
+        .unwrap();
+    assert_eq!(state.scenes.missing_source_files().len(), 1);
+    let replacement = state
+        .scenes
+        .search_for_missing_source_file(&parent_id, &image_source, std::slice::from_ref(&temp_root))
+        .unwrap();
+    assert_eq!(replacement, located_file);
+    let _ = std::fs::remove_dir_all(temp_root);
+}
+
+#[test]
+fn source_flip_and_blend_modes_change_composited_pixels() {
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+    let flipped = match state
+        .apply(AppCommand::AddSource {
+            scene_id: scene_id.clone(),
+            name: "Flipped capture".to_owned(),
+        })
+        .unwrap()
+        .first()
+        .unwrap()
+    {
+        AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+    state
+        .apply(AppCommand::UpdateSourceTransform {
+            scene_id: scene_id.clone(),
+            source_id: flipped,
+            transform: SourceTransform {
+                flip_horizontal: true,
+                ..SourceTransform::default()
+            },
+        })
+        .unwrap();
+    let input = CapturedFrame {
+        width: 2,
+        height: 1,
+        timestamp_ns: 1,
+        format: PixelFormat::Rgba8,
+        bytes: vec![10, 0, 0, 255, 200, 0, 0, 255],
+    }
+    .into_shared();
+    let flipped_output = PreviewRenderer::compose_output_frame(
+        state.scenes.active_scene().unwrap(),
+        2,
+        1,
+        Some(&input),
+        None,
+    )
+    .unwrap();
+    assert_eq!(flipped_output.bytes[0], 200);
+    assert_eq!(flipped_output.bytes[4], 10);
+
+    let overlay = match state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "Multiply overlay".to_owned(),
+            kind: SourceKind::ColorOverlay {
+                color_hex: 0x8040c8,
+            },
+            transform: SourceTransform::default(),
+        })
+        .unwrap()
+        .first()
+        .unwrap()
+    {
+        AppEvent::SourceAdded { source_id, .. } => source_id.clone(),
+        other => panic!("unexpected event: {other:?}"),
+    };
+    state
+        .apply(AppCommand::SetSourceBlendMode {
+            scene_id: scene_id.clone(),
+            source_id: overlay,
+            blend_mode: BlendMode::Multiply,
+        })
+        .unwrap();
+    let blended = PreviewRenderer::compose_output_frame(
+        state.scenes.active_scene().unwrap(),
+        2,
+        1,
+        Some(&input),
+        None,
+    )
+    .unwrap();
+    assert_eq!(blended.bytes[0], 100);
+    assert_eq!(blended.bytes[4], 5);
+}
+
+#[test]
+fn image_and_text_sources_are_composited() {
+    let temp_root =
+        std::env::temp_dir().join(format!("rustyobs-source-render-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let image_path = temp_root.join("pixel.png");
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([25, 50, 75, 255]))
+        .save(&image_path)
+        .unwrap();
+
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "Image".to_owned(),
+            kind: SourceKind::ImageFile { path: image_path },
+            transform: SourceTransform::default(),
+        })
+        .unwrap();
+    let image_output = PreviewRenderer::compose_collection_output_frame(
+        &state.scenes,
+        &scene_id,
+        2,
+        2,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(&image_output.bytes[..3], &[25, 50, 75]);
+
+    let mut text_state = AppState::default();
+    let text_scene_id = text_state.scenes.active_scene_id().unwrap().clone();
+    text_state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: text_scene_id.clone(),
+            name: "Text".to_owned(),
+            kind: SourceKind::Text {
+                text: "A".to_owned(),
+                color_hex: 0xff0000,
+            },
+            transform: SourceTransform::default(),
+        })
+        .unwrap();
+    let text_output = PreviewRenderer::compose_collection_output_frame(
+        &text_state.scenes,
+        &text_scene_id,
+        8,
+        8,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        text_output
+            .bytes
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] == 255)
+    );
+    let _ = std::fs::remove_dir_all(temp_root);
 }

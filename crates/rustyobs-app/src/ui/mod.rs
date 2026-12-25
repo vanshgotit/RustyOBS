@@ -9,14 +9,15 @@
 mod panels;
 mod theme;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
-    ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px, rgb,
+    AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathPromptOptions,
+    RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, rgb,
 };
 use rustyobs_core::audio::{
     AudioCaptureEvent, AudioDeviceInfo, AudioFilterConfig, CpalAudioEngine,
@@ -37,8 +38,8 @@ use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
 use rustyobs_core::video::{CapturedFrame, VideoFilterConfig};
 use rustyobs_core::{
-    AppCommand, AppState, CaptureState, RecordingState, SceneId, SceneTransition, SourceCrop,
-    SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
+    AppCommand, AppState, BlendMode, CaptureState, RecordingState, SceneId, SceneTransition,
+    SourceCrop, SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
     default_scenes_path, platform,
 };
 use smallvec::smallvec;
@@ -59,6 +60,8 @@ enum TransformOp {
     CropStep(f32),
     ResetCrop,
     ToggleAspect,
+    FlipHorizontal,
+    FlipVertical,
     Reset,
 }
 
@@ -69,6 +72,17 @@ struct ToastNotification {
     detail: String,
     is_error: bool,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewDrag {
+    scene_id: SceneId,
+    start_x: f32,
+    start_y: f32,
+    start_transforms: Vec<(SourceId, SourceTransform)>,
+    canvas_width: f32,
+    canvas_height: f32,
+    resize: bool,
 }
 
 /// Root GPUI view styled after OBS Studio.
@@ -105,6 +119,7 @@ pub(crate) struct StudioView {
     audio_polling: bool,
     transition_started_at: Option<Instant>,
     selected_source_id: Option<SourceId>,
+    selected_source_ids: HashSet<SourceId>,
     scene_counter: u32,
     source_counter: u32,
     rename_cursor: usize,
@@ -114,6 +129,7 @@ pub(crate) struct StudioView {
     scene_grid_mode: bool,
     theme_variant: theme::ThemeVariant,
     copied_transform: Option<SourceTransform>,
+    preview_drag: Option<PreviewDrag>,
     status_message: String,
     toast: Option<ToastNotification>,
 }
@@ -145,6 +161,11 @@ impl StudioView {
 
         let replay_seconds = state.config.replay_buffer_seconds;
         let container = state.config.container;
+        let selected_source_id = state
+            .scenes
+            .active_scene()
+            .and_then(|scene| scene.sources.first().map(|source| source.id.clone()));
+        let selected_source_ids = selected_source_id.iter().cloned().collect::<HashSet<_>>();
         let stream_config = StreamConfig {
             width: state.config.canvas_width,
             height: state.config.canvas_height,
@@ -186,7 +207,8 @@ impl StudioView {
             preview_polling: false,
             audio_polling: false,
             transition_started_at: None,
-            selected_source_id: None,
+            selected_source_id,
+            selected_source_ids,
             scene_counter: 2,
             source_counter: 1,
             rename_cursor: 0,
@@ -196,6 +218,7 @@ impl StudioView {
             scene_grid_mode: false,
             theme_variant: theme::ThemeVariant::Yami,
             copied_transform: None,
+            preview_drag: None,
             status_message,
             toast: None,
         }
@@ -580,6 +603,10 @@ impl StudioView {
                             scene.filters.iter().any(|filter| filter.enabled)
                                 || scene.sources.iter().any(|source| {
                                     matches!(source.kind, SourceKind::NestedScene { .. })
+                                        || matches!(source.kind, SourceKind::ImageFile { .. })
+                                        || source.transform.flip_horizontal
+                                        || source.transform.flip_vertical
+                                        || source.blend_mode != BlendMode::Normal
                                 })
                         });
                     let needs_output = view.recorder.is_some()
@@ -668,14 +695,22 @@ impl StudioView {
     fn sync_selected_source(&mut self) {
         let Some(active) = self.state.scenes.active_scene() else {
             self.selected_source_id = None;
+            self.selected_source_ids.clear();
             return;
         };
+        self.selected_source_ids
+            .retain(|id| active.sources.iter().any(|source| &source.id == id));
         let still_exists = self
             .selected_source_id
             .as_ref()
             .is_some_and(|id| active.sources.iter().any(|s| &s.id == id));
         if !still_exists {
             self.selected_source_id = active.sources.first().map(|s| s.id.clone());
+        }
+        if self.selected_source_ids.is_empty()
+            && let Some(id) = self.selected_source_id.as_ref()
+        {
+            self.selected_source_ids.insert(id.clone());
         }
     }
 
@@ -710,6 +745,148 @@ impl StudioView {
             .is_some_and(|source| source.locked)
     }
 
+    fn begin_preview_drag(
+        &mut self,
+        scene_id: SceneId,
+        source_id: SourceId,
+        event: &MouseDownEvent,
+        canvas_size: (f32, f32),
+        resize: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scene) = self.state.scenes.get(&scene_id) else {
+            return;
+        };
+        let mut selected: Vec<_> = self.selected_source_ids.iter().cloned().collect();
+        if !selected.contains(&source_id) {
+            selected = vec![source_id.clone()];
+            self.selected_source_ids = [source_id].into_iter().collect();
+            self.selected_source_id = selected.first().cloned();
+        }
+        let start_transforms: Vec<_> = selected
+            .iter()
+            .filter_map(|id| {
+                scene
+                    .sources
+                    .iter()
+                    .find(|source| &source.id == id && !source.locked)
+                    .map(|source| (id.clone(), source.transform))
+            })
+            .collect();
+        if start_transforms.is_empty() {
+            return;
+        }
+        self.preview_drag = Some(PreviewDrag {
+            scene_id,
+            start_x: f32::from(event.position.x),
+            start_y: f32::from(event.position.y),
+            start_transforms,
+            canvas_width: canvas_size.0.max(1.0),
+            canvas_height: canvas_size.1.max(1.0),
+            resize: resize || event.modifiers.shift,
+        });
+        cx.notify();
+    }
+
+    fn update_preview_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.preview_drag.clone() else {
+            return;
+        };
+        let dx = (f32::from(event.position.x) - drag.start_x) / drag.canvas_width;
+        let dy = (f32::from(event.position.y) - drag.start_y) / drag.canvas_height;
+        for (source_id, mut transform) in drag.start_transforms {
+            if drag.resize {
+                transform.width += dx;
+                transform.height += dy;
+            } else {
+                transform.x += dx;
+                transform.y += dy;
+            }
+            let _ = self.state.apply_with_plugins(
+                AppCommand::UpdateSourceTransform {
+                    scene_id: drag.scene_id.clone(),
+                    source_id,
+                    transform,
+                },
+                &mut self.plugins,
+            );
+        }
+        cx.notify();
+    }
+
+    fn end_preview_drag(&mut self, cx: &mut Context<Self>) {
+        if self.preview_drag.take().is_some() {
+            self.persist_workspace();
+            self.status_message = "Updated preview transform".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn render_preview_drag_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .cursor_move()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.update_preview_drag(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| this.end_preview_drag(cx)),
+            )
+    }
+
+    fn prompt_for_file_source(&mut self, image_source: bool, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(if image_source {
+                "Select an image source".into()
+            } else {
+                "Select a media source".into()
+            }),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if let Some(scene_id) = view.state.scenes.active_scene_id().cloned() {
+                    let name = path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(if image_source { "Image" } else { "Media" })
+                        .to_owned();
+                    let kind = if image_source {
+                        SourceKind::ImageFile { path }
+                    } else {
+                        SourceKind::MediaFile { path }
+                    };
+                    view.dispatch(
+                        AppCommand::AddOverlaySource {
+                            scene_id,
+                            name,
+                            kind,
+                            transform: SourceTransform::default(),
+                        },
+                        if image_source {
+                            "Added image source"
+                        } else {
+                            "Added media source"
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_transform_op(&mut self, op: TransformOp, cx: &mut Context<Self>) {
         let Some(scene) = self.state.scenes.active_scene() else {
             return;
@@ -717,10 +894,22 @@ impl StudioView {
         let Some(source_id) = self.selected_source_id.clone() else {
             return;
         };
-        let Some(source) = scene.sources.iter().find(|s| s.id == source_id) else {
-            return;
-        };
-        if source.locked {
+        let source_ids: Vec<_> = self
+            .selected_source_ids
+            .iter()
+            .cloned()
+            .chain(std::iter::once(source_id.clone()))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let transforms: Vec<_> = source_ids
+            .iter()
+            .filter_map(|id| {
+                let source = scene.sources.iter().find(|source| &source.id == id)?;
+                (!source.locked).then_some((id.clone(), source.transform))
+            })
+            .collect();
+        if transforms.is_empty() {
             self.show_toast(
                 "Source is locked",
                 "Unlock it from the Sources toolbar to edit its transform.",
@@ -729,50 +918,54 @@ impl StudioView {
             );
             return;
         }
-
-        let mut next = source.transform;
-        match op {
-            TransformOp::Move(dx, dy) => {
-                next.x += dx;
-                next.y += dy;
+        let scene_id = scene.id.clone();
+        let mut updated = false;
+        for (source_id, mut next) in transforms {
+            match op {
+                TransformOp::Move(dx, dy) => {
+                    next.x += dx;
+                    next.y += dy;
+                }
+                TransformOp::Resize(delta) => {
+                    next.width += delta;
+                    next.height += delta;
+                }
+                TransformOp::Rotate(deg) => {
+                    next.rotation_deg = (next.rotation_deg + deg).rem_euclid(360.0);
+                }
+                TransformOp::Center => {
+                    next.x = (1.0 - next.width) * 0.5;
+                    next.y = (1.0 - next.height) * 0.5;
+                }
+                TransformOp::CropStep(delta) => {
+                    next.crop.left += delta;
+                    next.crop.right += delta;
+                    next.crop.top += delta;
+                    next.crop.bottom += delta;
+                }
+                TransformOp::ResetCrop => next.crop = SourceCrop::default(),
+                TransformOp::ToggleAspect => next.preserve_aspect = !next.preserve_aspect,
+                TransformOp::FlipHorizontal => next.flip_horizontal = !next.flip_horizontal,
+                TransformOp::FlipVertical => next.flip_vertical = !next.flip_vertical,
+                TransformOp::Reset => next = SourceTransform::default(),
             }
-            TransformOp::Resize(delta) => {
-                next.width += delta;
-                next.height += delta;
-            }
-            TransformOp::Rotate(deg) => {
-                next.rotation_deg = (next.rotation_deg + deg).rem_euclid(360.0);
-            }
-            TransformOp::Center => {
-                next.x = (1.0 - next.width) * 0.5;
-                next.y = (1.0 - next.height) * 0.5;
-            }
-            TransformOp::CropStep(delta) => {
-                next.crop.left += delta;
-                next.crop.right += delta;
-                next.crop.top += delta;
-                next.crop.bottom += delta;
-            }
-            TransformOp::ResetCrop => {
-                next.crop = SourceCrop::default();
-            }
-            TransformOp::ToggleAspect => {
-                next.preserve_aspect = !next.preserve_aspect;
-            }
-            TransformOp::Reset => {
-                next = SourceTransform::default();
-            }
+            updated |= self
+                .state
+                .apply_with_plugins(
+                    AppCommand::UpdateSourceTransform {
+                        scene_id: scene_id.clone(),
+                        source_id,
+                        transform: next,
+                    },
+                    &mut self.plugins,
+                )
+                .is_ok();
         }
-
-        self.dispatch(
-            AppCommand::UpdateSourceTransform {
-                scene_id: scene.id.clone(),
-                source_id,
-                transform: next,
-            },
-            "Updated source transform",
-            cx,
-        );
+        if updated {
+            self.persist_workspace();
+            self.status_message = "Updated selected source transforms".to_owned();
+        }
+        cx.notify();
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -1248,8 +1441,22 @@ impl StudioView {
                 let selected_id = self.selected_source_id.clone();
                 div().flex().flex_col().flex_1().gap(px(2.0)).children(
                     scene.sources.iter().enumerate().map(|(idx, source)| {
-                        let is_selected = selected_id.as_ref() == Some(&source.id);
+                        let is_selected = self.selected_source_ids.contains(&source.id)
+                            || selected_id.as_ref() == Some(&source.id);
                         let select_id = source.id.clone();
+                        let group_members: Vec<_> = source.group_id.as_ref().map_or_else(
+                            || vec![source.id.clone()],
+                            |group_id| {
+                                scene
+                                    .sources
+                                    .iter()
+                                    .filter(|candidate| {
+                                        candidate.group_id.as_ref() == Some(group_id)
+                                    })
+                                    .map(|candidate| candidate.id.clone())
+                                    .collect()
+                            },
+                        );
                         let toggle_scene_id = scene_id.clone();
                         let toggle_source_id = source.id.clone();
                         let next_enabled = !source.enabled;
@@ -1258,6 +1465,15 @@ impl StudioView {
                             SourceKind::Webcam { .. } => "📷",
                             SourceKind::ColorOverlay { .. } => "▣",
                             SourceKind::NestedScene { .. } => "▱",
+                            SourceKind::Text { .. } => "T",
+                            SourceKind::ImageFile { .. } => "▧",
+                            SourceKind::MediaFile { .. } => "▶",
+                            SourceKind::Browser { .. } => "◎",
+                        };
+                        let display_name = if source.group_id.is_some() {
+                            format!("▰ {}", source.name)
+                        } else {
+                            source.name.clone()
                         };
 
                         div()
@@ -1274,10 +1490,23 @@ impl StudioView {
                                 theme::BG_INSET
                             }))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.selected_source_id = Some(select_id.clone());
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, _window, cx| {
+                                    let modifiers = event.modifiers();
+                                    if modifiers.control || modifiers.platform {
+                                        if !this.selected_source_ids.insert(select_id.clone()) {
+                                            this.selected_source_ids.remove(&select_id);
+                                        }
+                                        this.selected_source_id =
+                                            this.selected_source_ids.iter().next().cloned();
+                                    } else {
+                                        this.selected_source_ids =
+                                            group_members.iter().cloned().collect();
+                                        this.selected_source_id = Some(select_id.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex()
@@ -1297,7 +1526,7 @@ impl StudioView {
                                             } else {
                                                 theme::TEXT_MUTED
                                             }))
-                                            .child(source.name.clone()),
+                                            .child(display_name),
                                     ),
                             )
                             .child(action_button(
@@ -1438,6 +1667,73 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
+                "source-add-text",
+                "T",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        this.dispatch(
+                            AppCommand::AddOverlaySource {
+                                scene_id,
+                                name: "Text".to_owned(),
+                                kind: SourceKind::Text {
+                                    text: "Text".to_owned(),
+                                    color_hex: 0x1e293b,
+                                },
+                                transform: SourceTransform {
+                                    x: 0.1,
+                                    y: 0.1,
+                                    width: 0.4,
+                                    height: 0.15,
+                                    ..SourceTransform::default()
+                                },
+                            },
+                            "Added text source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-add-image",
+                "Image",
+                theme::BG_DOCK_HEADER,
+                |this, cx| this.prompt_for_file_source(true, cx),
+                cx,
+            ))
+            .child(action_button(
+                "source-add-media",
+                "Media",
+                theme::BG_DOCK_HEADER,
+                |this, cx| this.prompt_for_file_source(false, cx),
+                cx,
+            ))
+            .child(action_button(
+                "source-add-browser",
+                "Browser",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        this.dispatch(
+                            AppCommand::AddOverlaySource {
+                                scene_id,
+                                name: "Browser Source".to_owned(),
+                                kind: SourceKind::Browser {
+                                    url: "https://example.com".to_owned(),
+                                    width: 1280,
+                                    height: 720,
+                                },
+                                transform: SourceTransform::default(),
+                            },
+                            "Added browser source placeholder",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
                 "source-add-overlay",
                 "▣",
                 theme::BG_DOCK_HEADER,
@@ -1474,15 +1770,18 @@ impl StudioView {
                 "🗑",
                 theme::BG_DOCK_HEADER,
                 |this, cx| {
-                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
-                        this.dispatch(
-                            AppCommand::RemoveSource {
-                                scene_id,
-                                source_id,
-                            },
-                            "Removed source",
-                            cx,
-                        );
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
+                        for source_id in source_ids {
+                            this.dispatch(
+                                AppCommand::RemoveSource {
+                                    scene_id: scene_id.clone(),
+                                    source_id,
+                                },
+                                "Removed selected source",
+                                cx,
+                            );
+                        }
                     }
                 },
                 cx,
@@ -1499,6 +1798,44 @@ impl StudioView {
                                 source_id,
                             },
                             "Duplicated source",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-group",
+                "Group",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
+                        this.dispatch(
+                            AppCommand::GroupSources {
+                                scene_id,
+                                source_ids,
+                            },
+                            "Grouped selected sources",
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(action_button(
+                "source-ungroup",
+                "Ungroup",
+                theme::BG_DOCK_HEADER,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
+                        this.dispatch(
+                            AppCommand::UngroupSources {
+                                scene_id,
+                                source_ids,
+                            },
+                            "Ungrouped selected sources",
                             cx,
                         );
                     }
@@ -1662,7 +1999,7 @@ impl StudioView {
     }
 
     /// Center-right main preview canvas + OBS-style zoom/scale bar
-    fn render_preview_stage(&self, window: &Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_preview_stage(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_scene = self.state.scenes.active_scene();
         let viewport = window.viewport_size();
         let avail_w = (f32::from(viewport.width) - 310.0).max(320.0);
@@ -1699,17 +2036,51 @@ impl StudioView {
             })
             .unwrap_or_default();
 
+        let composite_required = active_scene.is_some_and(|scene| {
+            scene.filters.iter().any(|filter| filter.enabled)
+                || scene.sources.iter().any(|source| {
+                    matches!(
+                        source.kind,
+                        SourceKind::NestedScene { .. } | SourceKind::ImageFile { .. }
+                    ) || source.transform.flip_horizontal
+                        || source.transform.flip_vertical
+                        || source.blend_mode != BlendMode::Normal
+                })
+        });
         let composite_preview = self.composed_preview_image.as_ref().filter(|_| {
             active_scene.is_some_and(|scene| {
                 scene.filters.iter().any(|filter| filter.enabled)
-                    || scene
-                        .sources
-                        .iter()
-                        .any(|source| matches!(source.kind, SourceKind::NestedScene { .. }))
+                    || scene.sources.iter().any(|source| {
+                        matches!(source.kind, SourceKind::NestedScene { .. })
+                            || matches!(source.kind, SourceKind::ImageFile { .. })
+                            || source.transform.flip_horizontal
+                            || source.transform.flip_vertical
+                            || source.blend_mode != BlendMode::Normal
+                    })
             })
         });
+        let fallback_preview = if composite_required && composite_preview.is_none() {
+            active_scene
+                .and_then(|scene| {
+                    PreviewRenderer::compose_collection_output_frame(
+                        &self.state.scenes,
+                        &scene.id,
+                        stage_rect.width.max(1.0) as u32,
+                        stage_rect.height.max(1.0) as u32,
+                        self.latest_screen_frame.as_ref(),
+                        self.latest_webcam_frame.as_ref(),
+                    )
+                })
+                .and_then(|frame| {
+                    image::RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra_bytes())
+                })
+                .map(|rgba| Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)])))
+        } else {
+            None
+        };
+        let composite_preview = composite_preview.or(fallback_preview.as_ref());
         let compositor_stage = if let Some(preview) = composite_preview {
-            div()
+            let mut stage = div()
                 .relative()
                 .w(px(stage_rect.width))
                 .h(px(stage_rect.height))
@@ -1721,7 +2092,77 @@ impl StudioView {
                     img(Arc::clone(preview))
                         .size_full()
                         .object_fit(ObjectFit::Fill),
-                )
+                );
+            let scene_id = active_scene.map(|scene| scene.id.clone());
+            for layer in &layers {
+                let source_id = layer.source_id.clone();
+                let handle_source_id = source_id.clone();
+                let drag_scene_id = scene_id.clone();
+                let selected = self.selected_source_ids.contains(&source_id)
+                    || self.selected_source_id.as_ref() == Some(&source_id);
+                let hitbox = div()
+                    .absolute()
+                    .left(px(layer.bounds.x))
+                    .top(px(layer.bounds.y))
+                    .w(px(layer.bounds.width))
+                    .h(px(layer.bounds.height))
+                    .border_1()
+                    .border_color(rgb(if selected {
+                        theme::BORDER_ACTIVE
+                    } else {
+                        theme::BG_PREVIEW_CANVAS
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            if let Some(scene_id) = drag_scene_id.clone() {
+                                this.begin_preview_drag(
+                                    scene_id,
+                                    source_id.clone(),
+                                    event,
+                                    (stage_rect.width, stage_rect.height),
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }),
+                    );
+                let hitbox = if selected {
+                    let handle_scene_id = scene_id.clone();
+                    hitbox.child(
+                        div()
+                            .absolute()
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .bg(rgb(theme::BORDER_ACTIVE))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    if let Some(scene_id) = handle_scene_id.clone() {
+                                        this.begin_preview_drag(
+                                            scene_id,
+                                            handle_source_id.clone(),
+                                            event,
+                                            (stage_rect.width, stage_rect.height),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                } else {
+                    hitbox
+                };
+                stage = stage.child(hitbox);
+            }
+            if self.preview_drag.is_some() {
+                stage = stage.child(self.render_preview_drag_capture(cx));
+            }
+            stage
         } else if layers.is_empty() {
             div()
                 .flex()
@@ -1737,6 +2178,7 @@ impl StudioView {
                 .child("Add a source in the Sources dock or click Start Capture below.")
         } else {
             let selected_id = self.selected_source_id.as_ref();
+            let scene_id = active_scene.map(|scene| scene.id.clone());
             let mut stage = div()
                 .relative()
                 .w(px(stage_rect.width))
@@ -1748,6 +2190,9 @@ impl StudioView {
 
             for layer in layers {
                 let is_selected = selected_id == Some(&layer.source_id);
+                let drag_scene_id = scene_id.clone();
+                let drag_source_id = layer.source_id.clone();
+                let handle_source_id = drag_source_id.clone();
                 let mut layer_box = div()
                     .absolute()
                     .left(px(layer.bounds.x))
@@ -1761,7 +2206,51 @@ impl StudioView {
                     } else {
                         theme::BORDER_SUBTLE
                     }))
-                    .overflow_hidden();
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            if let Some(scene_id) = drag_scene_id.clone() {
+                                this.begin_preview_drag(
+                                    scene_id,
+                                    drag_source_id.clone(),
+                                    event,
+                                    (stage_rect.width, stage_rect.height),
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }),
+                    );
+
+                if is_selected {
+                    let handle_scene_id = scene_id.clone();
+                    layer_box = layer_box.child(
+                        div()
+                            .absolute()
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .bg(rgb(theme::BORDER_ACTIVE))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                    if let Some(scene_id) = handle_scene_id.clone() {
+                                        this.begin_preview_drag(
+                                            scene_id,
+                                            handle_source_id.clone(),
+                                            event,
+                                            (stage_rect.width, stage_rect.height),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    );
+                }
 
                 match layer.kind {
                     SourceKind::LiveCapture => {
@@ -1824,9 +2313,52 @@ impl StudioView {
                             .text_color(rgb(theme::TEXT_SECONDARY))
                             .child(format!("Nested scene: {scene_id}"));
                     }
+                    SourceKind::Text { text, color_hex } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(color_hex))
+                            .text_size(px(16.0))
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child(text);
+                    }
+                    SourceKind::ImageFile { path } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Image: {}", path.display()));
+                    }
+                    SourceKind::MediaFile { path } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Media: {}", path.display()));
+                    }
+                    SourceKind::Browser { url, .. } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Browser: {url}"));
+                    }
                 }
 
                 stage = stage.child(layer_box);
+            }
+            if self.preview_drag.is_some() {
+                stage = stage.child(self.render_preview_drag_capture(cx));
             }
             stage
         };
@@ -2040,6 +2572,16 @@ impl StudioView {
     }
 
     fn render_properties_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let blend_mode = self
+            .state
+            .scenes
+            .active_scene()
+            .and_then(|scene| {
+                self.selected_source_id
+                    .as_ref()
+                    .and_then(|id| scene.sources.iter().find(|source| &source.id == id))
+            })
+            .map_or(BlendMode::Normal, |source| source.blend_mode);
         div()
             .flex()
             .items_center()
@@ -2125,6 +2667,47 @@ impl StudioView {
                 "Rot +15°",
                 theme::BG_BUTTON,
                 |this, cx| this.apply_transform_op(TransformOp::Rotate(15.0), cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-flip-horizontal",
+                "Flip H",
+                theme::BG_BUTTON,
+                |this, cx| this.apply_transform_op(TransformOp::FlipHorizontal, cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-flip-vertical",
+                "Flip V",
+                theme::BG_BUTTON,
+                |this, cx| this.apply_transform_op(TransformOp::FlipVertical, cx),
+                cx,
+            ))
+            .child(action_button(
+                "xf-blend-mode",
+                &format!("Blend: {blend_mode:?}"),
+                theme::BG_BUTTON,
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned()
+                        && let Some(source_id) = this.selected_source_id.clone()
+                    {
+                        let next = this
+                            .state
+                            .scenes
+                            .active_scene()
+                            .and_then(|scene| scene.sources.iter().find(|s| s.id == source_id))
+                            .map_or(BlendMode::Normal, |source| source.blend_mode.next());
+                        this.dispatch(
+                            AppCommand::SetSourceBlendMode {
+                                scene_id,
+                                source_id,
+                                blend_mode: next,
+                            },
+                            "Changed source blend mode",
+                            cx,
+                        );
+                    }
+                },
                 cx,
             ))
             .child(action_button(

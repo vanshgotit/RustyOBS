@@ -6,11 +6,13 @@
 //! or Vulkan (Linux).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use crate::core::{SceneId, SourceId};
 use crate::scenes::{
-    Scene, SceneCollection, SourceCrop, SourceKind, SourceTransform, TransitionKind,
+    BlendMode, Scene, SceneCollection, SourceCrop, SourceKind, SourceTransform, TransitionKind,
 };
 use crate::video::{CapturedFrame, PixelFormat};
 
@@ -34,6 +36,30 @@ pub struct CompositorLayer {
     pub crop: SourceCrop,
     pub opacity: f32,
     pub preserve_aspect: bool,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub blend_mode: BlendMode,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlitOptions {
+    bounds: Rect,
+    crop: SourceCrop,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    blend_mode: BlendMode,
+}
+
+impl From<&CompositorLayer> for BlitOptions {
+    fn from(layer: &CompositorLayer) -> Self {
+        Self {
+            bounds: layer.bounds,
+            crop: layer.crop,
+            flip_horizontal: layer.flip_horizontal,
+            flip_vertical: layer.flip_vertical,
+            blend_mode: layer.blend_mode,
+        }
+    }
 }
 
 /// Computes an aspect-ratio-preserving rectangle centered inside `(dst_x, dst_y, dst_w, dst_h)`.
@@ -103,6 +129,9 @@ impl PreviewRenderer {
                 crop,
                 opacity: 1.0,
                 preserve_aspect: source.transform.preserve_aspect,
+                flip_horizontal: source.transform.flip_horizontal,
+                flip_vertical: source.transform.flip_vertical,
+                blend_mode: source.blend_mode,
             });
         }
 
@@ -281,13 +310,18 @@ impl PreviewRenderer {
                     &mut canvas,
                     out_width,
                     out_height,
-                    Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: out_width as f32,
-                        height: out_height as f32,
+                    BlitOptions {
+                        bounds: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: out_width as f32,
+                            height: out_height as f32,
+                        },
+                        crop: SourceCrop::default(),
+                        flip_horizontal: false,
+                        flip_vertical: false,
+                        blend_mode: BlendMode::Normal,
                     },
-                    SourceCrop::default(),
                 );
                 return Some(apply_scene_filters(
                     scene,
@@ -309,6 +343,7 @@ impl PreviewRenderer {
             && scene.filters.iter().all(|filter| !filter.enabled)
             && let Some(src) = scene.sources.iter().find(|s| s.enabled)
             && matches!(src.kind, SourceKind::LiveCapture)
+            && src.blend_mode == BlendMode::Normal
             && src.transform == SourceTransform::default()
             && let Some(frame) = screen_frame
             && frame.width == out_width
@@ -325,7 +360,7 @@ impl PreviewRenderer {
 
         let mut latest_ts = 0_u64;
         for layer in layers {
-            match layer.kind {
+            match layer.kind.clone() {
                 SourceKind::LiveCapture => {
                     if let Some(frame) = screen_frame {
                         latest_ts = latest_ts.max(frame.timestamp_ns);
@@ -334,8 +369,7 @@ impl PreviewRenderer {
                             &mut canvas,
                             out_width,
                             out_height,
-                            layer.bounds,
-                            layer.crop,
+                            BlitOptions::from(&layer),
                         );
                     }
                 }
@@ -347,13 +381,30 @@ impl PreviewRenderer {
                             &mut canvas,
                             out_width,
                             out_height,
-                            layer.bounds,
-                            layer.crop,
+                            BlitOptions::from(&layer),
                         );
                     }
                 }
                 SourceKind::ColorOverlay { color_hex } => {
-                    fill_rect_rgba(&mut canvas, out_width, out_height, layer.bounds, color_hex);
+                    fill_rect_rgba(
+                        &mut canvas,
+                        out_width,
+                        out_height,
+                        layer.bounds,
+                        color_hex,
+                        layer.blend_mode,
+                    );
+                }
+                SourceKind::ImageFile { path } => {
+                    if let Some(frame) = load_image_frame(&path) {
+                        blit_scaled_rgba(
+                            &frame,
+                            &mut canvas,
+                            out_width,
+                            out_height,
+                            BlitOptions::from(&layer),
+                        );
+                    }
                 }
                 SourceKind::NestedScene { .. } => {
                     if let Some(frame) = nested_frames.get(&layer.source_id) {
@@ -363,11 +414,20 @@ impl PreviewRenderer {
                             &mut canvas,
                             out_width,
                             out_height,
-                            layer.bounds,
-                            layer.crop,
+                            BlitOptions::from(&layer),
                         );
                     }
                 }
+                SourceKind::Text { text, color_hex } => draw_bitmap_text(
+                    &mut canvas,
+                    out_width,
+                    out_height,
+                    layer.bounds,
+                    &text,
+                    color_hex,
+                    layer.blend_mode,
+                ),
+                SourceKind::MediaFile { .. } | SourceKind::Browser { .. } => {}
             }
         }
 
@@ -383,6 +443,35 @@ impl PreviewRenderer {
             .into_shared(),
         ))
     }
+}
+
+fn load_image_frame(path: &Path) -> Option<Arc<CapturedFrame>> {
+    type ImageCache = Mutex<HashMap<PathBuf, (Option<SystemTime>, Arc<CapturedFrame>)>>;
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+
+    let modified = std::fs::metadata(path).ok()?.modified().ok();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(entries) = cache.lock()
+        && let Some((cached_modified, frame)) = entries.get(path)
+        && *cached_modified == modified
+    {
+        return Some(Arc::clone(frame));
+    }
+
+    let image = image::open(path).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    let frame = CapturedFrame {
+        width,
+        height,
+        timestamp_ns: 0,
+        format: PixelFormat::Rgba8,
+        bytes: image.into_raw(),
+    }
+    .into_shared();
+    if let Ok(mut entries) = cache.lock() {
+        entries.insert(path.to_path_buf(), (modified, Arc::clone(&frame)));
+    }
+    Some(frame)
 }
 
 fn apply_scene_filters(scene: &Scene, frame: Arc<CapturedFrame>) -> Arc<CapturedFrame> {
@@ -415,9 +504,15 @@ fn blit_scaled_rgba(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
-    bounds: Rect,
-    crop: SourceCrop,
+    options: BlitOptions,
 ) {
+    let BlitOptions {
+        bounds,
+        crop,
+        flip_horizontal,
+        flip_vertical,
+        blend_mode,
+    } = options;
     if src.width == 0
         || src.height == 0
         || src.bytes.len() < (src.width as usize * src.height as usize * 4)
@@ -442,22 +537,35 @@ fn blit_scaled_rgba(
     let src_span_h = vis_h * src.height as f32;
 
     for y in dy0..dy1 {
-        let v = (y - dy0) as f32 / span_h as f32;
+        let v = (y - dy0) as f32 / span_h as f32 + 0.5 / span_h as f32;
+        let v = if flip_vertical { 1.0 - v } else { v };
         let sy = ((src_y0 + v * src_span_h) as u32).min(src.height - 1);
         let src_row_off = (sy as usize) * (src.width as usize) * 4;
         let dst_row_off = (y as usize) * (dst_w as usize) * 4;
 
         for x in dx0..dx1 {
-            let u = (x - dx0) as f32 / span_w as f32;
+            let u = (x - dx0) as f32 / span_w as f32 + 0.5 / span_w as f32;
+            let u = if flip_horizontal { 1.0 - u } else { u };
             let sx = ((src_x0 + u * src_span_w) as u32).min(src.width - 1);
             let s_idx = src_row_off + (sx as usize) * 4;
             let d_idx = dst_row_off + (x as usize) * 4;
-            dst[d_idx..d_idx + 4].copy_from_slice(&src.bytes[s_idx..s_idx + 4]);
+            blend_pixel(
+                &mut dst[d_idx..d_idx + 4],
+                &src.bytes[s_idx..s_idx + 4],
+                blend_mode,
+            );
         }
     }
 }
 
-fn fill_rect_rgba(dst: &mut [u8], dst_w: u32, dst_h: u32, bounds: Rect, color_hex: u32) {
+fn fill_rect_rgba(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    bounds: Rect,
+    color_hex: u32,
+    blend_mode: BlendMode,
+) {
     let r = ((color_hex >> 16) & 0xff) as u8;
     let g = ((color_hex >> 8) & 0xff) as u8;
     let b = (color_hex & 0xff) as u8;
@@ -470,10 +578,143 @@ fn fill_rect_rgba(dst: &mut [u8], dst_w: u32, dst_h: u32, bounds: Rect, color_he
         let row_off = (y as usize) * (dst_w as usize) * 4;
         for x in dx0..dx1 {
             let d_idx = row_off + (x as usize) * 4;
-            dst[d_idx] = r;
-            dst[d_idx + 1] = g;
-            dst[d_idx + 2] = b;
-            dst[d_idx + 3] = 255;
+            blend_pixel(&mut dst[d_idx..d_idx + 4], &[r, g, b, 255], blend_mode);
         }
+    }
+}
+
+fn blend_pixel(destination: &mut [u8], source: &[u8], mode: BlendMode) {
+    if mode == BlendMode::Normal {
+        let alpha = f32::from(source[3]) / 255.0;
+        let destination_alpha = f32::from(destination[3]) / 255.0;
+        let output_alpha = alpha + destination_alpha * (1.0 - alpha);
+        if output_alpha <= 0.0 {
+            destination.fill(0);
+            return;
+        }
+        for channel in 0..3 {
+            let src = f32::from(source[channel]);
+            let dst = f32::from(destination[channel]);
+            destination[channel] = ((src * alpha + dst * destination_alpha * (1.0 - alpha))
+                / output_alpha)
+                .round() as u8;
+        }
+        destination[3] = (output_alpha * 255.0).round() as u8;
+        return;
+    }
+    let alpha = f32::from(source[3]) / 255.0;
+    for channel in 0..3 {
+        let src = f32::from(source[channel]);
+        let dst = f32::from(destination[channel]);
+        let blended = match mode {
+            BlendMode::Normal => src,
+            BlendMode::Add => (src + dst).min(255.0),
+            BlendMode::Subtract => (dst - src).max(0.0),
+            BlendMode::Screen => 255.0 - ((255.0 - src) * (255.0 - dst) / 255.0),
+            BlendMode::Multiply => src * dst / 255.0,
+            BlendMode::Lighten => src.max(dst),
+            BlendMode::Darken => src.min(dst),
+        };
+        destination[channel] = (blended * alpha + dst * (1.0 - alpha)).round() as u8;
+    }
+    destination[3] = 255;
+}
+
+fn draw_bitmap_text(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    bounds: Rect,
+    text: &str,
+    color_hex: u32,
+    blend_mode: BlendMode,
+) {
+    let chars: Vec<_> = text.chars().take(256).collect();
+    if chars.is_empty() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return;
+    }
+    let natural_width = chars.len() as f32 * 6.0 - 1.0;
+    let scale = (bounds.width / natural_width)
+        .min(bounds.height / 7.0)
+        .floor()
+        .max(1.0) as u32;
+    let text_width = (natural_width as u32).saturating_mul(scale);
+    let text_height = 7 * scale;
+    let start_x = (bounds.x + (bounds.width - text_width as f32) * 0.5).max(0.0) as u32;
+    let start_y = (bounds.y + (bounds.height - text_height as f32) * 0.5).max(0.0) as u32;
+    let color = [
+        ((color_hex >> 16) & 0xff) as u8,
+        ((color_hex >> 8) & 0xff) as u8,
+        (color_hex & 0xff) as u8,
+        255,
+    ];
+
+    for (char_idx, ch) in chars.into_iter().enumerate() {
+        let glyph = glyph_rows(ch);
+        for (row_idx, row) in glyph.into_iter().enumerate() {
+            for col_idx in 0..5 {
+                if row & (1 << (4 - col_idx)) == 0 {
+                    continue;
+                }
+                for y_scale in 0..scale {
+                    for x_scale in 0..scale {
+                        let x = start_x + (char_idx as u32 * 6 + col_idx as u32) * scale + x_scale;
+                        let y = start_y + row_idx as u32 * scale + y_scale;
+                        if x < dst_w && y < dst_h {
+                            let index = ((y * dst_w + x) * 4) as usize;
+                            blend_pixel(&mut dst[index..index + 4], &color, blend_mode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_rows(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 18, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 21, 10],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [14, 16, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 1, 14],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        ':' => [0, 12, 12, 0, 12, 12, 0],
+        '/' => [1, 2, 2, 4, 8, 8, 16],
+        ' ' => [0; 7],
+        _ => [14, 17, 1, 2, 4, 0, 4],
     }
 }

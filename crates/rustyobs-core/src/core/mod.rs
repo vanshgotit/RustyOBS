@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use self::hotkeys::{HotkeyAction, HotkeyBinding, HotkeyMap};
 pub use crate::audio::AudioFilterConfig;
 pub use crate::error::{Result, RustyObsError};
-use crate::scenes::{SceneTransition, SourceKind, SourceTransform};
+use crate::scenes::{BlendMode, SceneTransition, SourceKind, SourceTransform};
 use crate::video::VideoFilterConfig;
 
 /// Strongly-typed identifier for a [`crate::scenes::Scene`].
@@ -194,6 +194,19 @@ pub enum AppCommand {
         source_id: SourceId,
         path: Option<PathBuf>,
     },
+    GroupSources {
+        scene_id: SceneId,
+        source_ids: Vec<SourceId>,
+    },
+    UngroupSources {
+        scene_id: SceneId,
+        source_ids: Vec<SourceId>,
+    },
+    SetSourceBlendMode {
+        scene_id: SceneId,
+        source_id: SourceId,
+        blend_mode: BlendMode,
+    },
     SetSourceEnabled {
         scene_id: SceneId,
         source_id: SourceId,
@@ -284,6 +297,20 @@ pub enum AppEvent {
         scene_id: SceneId,
         source_id: SourceId,
         path: Option<PathBuf>,
+    },
+    SourcesGrouped {
+        scene_id: SceneId,
+        group_id: String,
+        source_ids: Vec<SourceId>,
+    },
+    SourcesUngrouped {
+        scene_id: SceneId,
+        source_ids: Vec<SourceId>,
+    },
+    SourceBlendModeChanged {
+        scene_id: SceneId,
+        source_id: SourceId,
+        blend_mode: BlendMode,
     },
     SourceEnabledChanged {
         scene_id: SceneId,
