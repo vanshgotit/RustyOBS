@@ -97,6 +97,7 @@ pub(crate) struct StudioView {
     rename_cursor: usize,
     show_properties: bool,
     show_settings: bool,
+    studio_mode: bool,
     status_message: String,
 }
 
@@ -173,6 +174,7 @@ impl StudioView {
             rename_cursor: 0,
             show_properties: false,
             show_settings: false,
+            studio_mode: false,
             status_message,
         }
     }
@@ -1538,6 +1540,105 @@ impl StudioView {
         let zoom_pct =
             ((stage_rect.width / (self.state.config.canvas_width as f32)) * 100.0).round() as u32;
 
+        let stage_view = if self.studio_mode {
+            let half_w = ((stage_rect.width - 60.0) * 0.5).max(180.0);
+            let half_h = (half_w * 9.0 / 16.0).min(stage_rect.height);
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("Preview"),
+                        )
+                        .child(
+                            div()
+                                .w(px(half_w))
+                                .h(px(half_h))
+                                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_ACTIVE))
+                                .overflow_hidden()
+                                .child(if let Some(ref preview) = self.preview_image {
+                                    img(Arc::clone(preview))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .size_full()
+                                        .justify_center()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("Preview")
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme::BG_BUTTON))
+                        .text_size(px(11.0))
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child("Transition →"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("Program"),
+                        )
+                        .child(
+                            div()
+                                .w(px(half_w))
+                                .h(px(half_h))
+                                .bg(rgb(theme::BG_PREVIEW_CANVAS))
+                                .border_1()
+                                .border_color(rgb(theme::STATUS_RECORDING))
+                                .overflow_hidden()
+                                .child(if let Some(ref preview) = self.preview_image {
+                                    img(Arc::clone(preview))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .size_full()
+                                        .justify_center()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme::TEXT_MUTED))
+                                        .child("Program")
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            compositor_stage.into_any_element()
+        };
+
         div()
             .flex()
             .flex_1()
@@ -1549,7 +1650,7 @@ impl StudioView {
             .gap(px(4.0))
             .pt(px(8.0))
             .pb(px(4.0))
-            .child(compositor_stage)
+            .child(stage_view)
             .child(
                 div()
                     .flex()
@@ -1616,7 +1717,7 @@ impl StudioView {
                     ))
                     .child(action_button(
                         "ctx-filters",
-                        "▤ Capture Targets",
+                        "▤ Filters",
                         if self.show_settings {
                             theme::OBS_BLUE_SELECTED
                         } else {
@@ -1838,6 +1939,21 @@ impl StudioView {
                 },
                 cx,
             ))
+            .child(action_button(
+                "drawer-replay",
+                if self.replay_active {
+                    "Replay Buffer: ON"
+                } else {
+                    "Replay Buffer: OFF"
+                },
+                if self.replay_active {
+                    theme::OBS_BLUE_SELECTED
+                } else {
+                    theme::BG_BUTTON
+                },
+                |this, cx| this.toggle_replay_buffer(cx),
+                cx,
+            ))
     }
 
     /// Bottom dock 1: Audio Mixer (OBS style with blue slider + tri-color dB meter)
@@ -1973,6 +2089,7 @@ impl StudioView {
                             ))
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .items_center()
                                     .w(px(total_w))
@@ -1985,7 +2102,16 @@ impl StudioView {
                                         } else {
                                             theme::OBS_SLIDER_TRACK
                                         },
-                                    ))),
+                                    )))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px((vol_w - 6.0).clamp(0.0, total_w - 12.0)))
+                                            .w(px(12.0))
+                                            .h(px(10.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(theme::TEXT_PRIMARY)),
+                                    ),
                             )
                             .child(action_button(
                                 ("audio-dec", idx),
@@ -2057,7 +2183,9 @@ impl StudioView {
                             .ml(px(30.0))
                             .text_size(px(9.0))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("-60    -48    -36    -24    -18    -12     -6      0"),
+                            .child(
+                                "-60   -54   -48   -42   -36   -30   -24   -18   -12    -6     0",
+                            ),
                     )
             })
             .collect();
@@ -2326,38 +2454,20 @@ impl StudioView {
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(div().flex_1().child(control_button(
-                            "ctrl-replay-arm",
-                            if self.replay_active {
-                                "Replay Buffer: ON"
-                            } else {
-                                "Replay Buffer"
-                            },
-                            self.replay_active,
-                            theme::OBS_BLUE_SELECTED,
-                            |this, cx| this.toggle_replay_buffer(cx),
-                            cx,
-                        )))
-                        .child(action_button(
-                            "ctrl-replay-save",
-                            "Save",
-                            theme::BG_BUTTON,
-                            |this, cx| this.save_replay_now(cx),
-                            cx,
-                        )),
-                )
+                .child(control_button(
+                    "ctrl-studio-mode",
+                    "Studio Mode",
+                    self.studio_mode,
+                    theme::OBS_BLUE_SELECTED,
+                    |this, cx| {
+                        this.studio_mode = !this.studio_mode;
+                        cx.notify();
+                    },
+                    cx,
+                ))
                 .child(control_button(
                     "ctrl-settings",
-                    if self.show_settings {
-                        "Close Settings"
-                    } else {
-                        "Settings"
-                    },
+                    "Settings",
                     self.show_settings,
                     theme::OBS_BLUE_SELECTED,
                     |this, cx| {

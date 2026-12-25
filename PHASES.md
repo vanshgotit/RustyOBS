@@ -302,3 +302,26 @@ The immediate objective is to complete:
 A functional native studio with a real screen capture preview.
 
 Recording and streaming come after the capture pipeline is stable.
+
+---
+
+# OBS Feature Parity Mapping (`OBS-features.csv`)
+
+Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](OBS-features.csv):
+
+- **Done:** 29 features
+- **Partial:** 32 features
+- **To do:** 174 features
+
+| Area | Implemented (`Done`) | Partial (`Partial`) | Pending (`To do`) |
+|---|---|---|---|
+| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, TOML import/export | Transition override | Grid mode, nested scenes, scene filters, OBS/Streamlabs/XSplit importers, missing-file finder |
+| **Sources & Transform** | Add/remove sources, show/hide, color overlay, edge crop | Up/down reorder, position/size/aspect edit, reset transform | Source lock, groups, multi-select, drag/resize handles in preview, rotation/flip, blend modes, Browser/Text/Media/Image sources |
+| **Preview & Studio Mode** | Live composed preview | — | Studio Mode (dual Preview/Program + T-bar), zoom/pan, snapping guides, undo/redo |
+| **Transitions** | Cut, Fade | Slide Left/Right, Zoom, duration stepper | Swipe, Fade to Color, Luma Wipe, Stinger |
+| **Capture & Video Devices** | Display capture, Window capture | Cursor toggle, PipeWire/X11 Linux backends, FFmpeg webcam (`avfoundation`/`dshow`/`v4l2`) | macOS app/Syphon capture, Windows Game/DXGI/WGC selector, DeckLink/AJA |
+| **Audio & Filters** | Microphone capture, per-bus volume slider, mute/unmute, tri-color dB level meters | Desktop/loopback capture, sample rate resampling, multi-track config, gain/noise gate/compressor DSP | Per-app audio, RNNoise/Speex, VST 2/3, 3-band EQ, monitoring device, push-to-talk, sync offset |
+| **Recording & Replay** | Start/stop recording, MKV, fragmented MP4, crash recovery, Replay Buffer (start/stop/save) | Recording folder default | Pause/resume, hybrid MP4/MOV, remuxer, chapter markers, auto-splitting, low-disk guard |
+| **Virtual Camera & Screenshots** | — | Virtual camera sink lifecycle | OS driver registration (CoreMediaIO / DirectShow / `v4l2loopback`), screenshots |
+| **Encoders & Streaming** | `libx264`, `AAC`, RTMP/RTMPS start/stop, auto-reconnect | `VideoToolbox`/`NVENC`/`AMF`/`QSV`/`VA-API` H.264/HEVC via FFmpeg | Rate control modes (CBR/VBR/CRF/CQP), AV1, SRT/RIST/WHIP/HLS, Twitch/YouTube account docks |
+| **Interface, Hotkeys & Extensibility** | OBS Yami-style docks, Status bar | Hotkeys (in-window), Profiles, Permission onboarding, Panic-isolated `PluginHost`, Crash/Log infrastructure | Movable/floating docks, full Settings dialog, Stats dock, Projectors/Multiview, WebSocket server, Lua/Python scripting, auto-updater |
