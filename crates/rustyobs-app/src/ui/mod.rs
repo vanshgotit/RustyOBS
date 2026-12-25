@@ -17,7 +17,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathPromptOptions,
-    RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px, rgb,
+    RenderImage, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, px, rgb,
 };
 use rustyobs_core::audio::{
     AudioCaptureEvent, AudioDeviceInfo, AudioFilterConfig, CpalAudioEngine,
@@ -38,9 +39,9 @@ use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
 use rustyobs_core::video::{CapturedFrame, VideoFilterConfig};
 use rustyobs_core::{
-    AppCommand, AppState, BlendMode, CaptureState, RecordingState, SceneId, SceneTransition,
-    SourceCrop, SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
-    default_scenes_path, platform,
+    AppCommand, AppState, BlendMode, CaptureState, RecordingState, SceneCollection, SceneId,
+    SceneTransition, SourceCrop, SourceId, SourceKind, SourceTransform, StreamingState,
+    default_config_path, default_scenes_path, platform,
 };
 use smallvec::smallvec;
 
@@ -83,6 +84,13 @@ struct PreviewDrag {
     canvas_width: f32,
     canvas_height: f32,
     resize: bool,
+    scenes_before: SceneCollection,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SnapGuides {
+    x: Option<f32>,
+    y: Option<f32>,
 }
 
 /// Root GPUI view styled after OBS Studio.
@@ -130,6 +138,13 @@ pub(crate) struct StudioView {
     theme_variant: theme::ThemeVariant,
     copied_transform: Option<SourceTransform>,
     preview_drag: Option<PreviewDrag>,
+    preview_zoom: f32,
+    preview_pan: (f32, f32),
+    snap_guides: SnapGuides,
+    transition_manual_progress: Option<f32>,
+    tbar_drag: Option<(f32, f32)>,
+    undo_stack: Vec<SceneCollection>,
+    redo_stack: Vec<SceneCollection>,
     status_message: String,
     toast: Option<ToastNotification>,
 }
@@ -219,6 +234,13 @@ impl StudioView {
             theme_variant: theme::ThemeVariant::Yami,
             copied_transform: None,
             preview_drag: None,
+            preview_zoom: 1.0,
+            preview_pan: (0.0, 0.0),
+            snap_guides: SnapGuides::default(),
+            transition_manual_progress: None,
+            tbar_drag: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             status_message,
             toast: None,
         }
@@ -672,8 +694,14 @@ impl StudioView {
 
     fn dispatch(&mut self, command: AppCommand, label: &str, cx: &mut Context<Self>) {
         let is_scene_switch = matches!(command, AppCommand::SelectScene { .. });
+        let scenes_before = self.state.scenes.clone();
         match self.state.apply_with_plugins(command, &mut self.plugins) {
             Ok(_) => {
+                if self.state.scenes != scenes_before {
+                    self.undo_stack.push(scenes_before);
+                    self.undo_stack.truncate(100);
+                    self.redo_stack.clear();
+                }
                 self.sync_selected_source();
                 if is_scene_switch {
                     self.transition_started_at = Some(Instant::now());
@@ -784,6 +812,7 @@ impl StudioView {
             canvas_width: canvas_size.0.max(1.0),
             canvas_height: canvas_size.1.max(1.0),
             resize: resize || event.modifiers.shift,
+            scenes_before: self.state.scenes.clone(),
         });
         cx.notify();
     }
@@ -792,8 +821,32 @@ impl StudioView {
         let Some(drag) = self.preview_drag.clone() else {
             return;
         };
-        let dx = (f32::from(event.position.x) - drag.start_x) / drag.canvas_width;
-        let dy = (f32::from(event.position.y) - drag.start_y) / drag.canvas_height;
+        let mut dx = (f32::from(event.position.x) - drag.start_x) / drag.canvas_width;
+        let mut dy = (f32::from(event.position.y) - drag.start_y) / drag.canvas_height;
+        self.snap_guides = SnapGuides::default();
+        if !drag.resize
+            && let Some((_, primary)) = drag.start_transforms.first()
+            && let Some(scene) = self.state.scenes.get(&drag.scene_id)
+        {
+            let mut x_targets = vec![(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
+            let mut y_targets = x_targets.clone();
+            for source in &scene.sources {
+                if !drag.start_transforms.iter().any(|(id, _)| id == &source.id) {
+                    let t = source.transform;
+                    x_targets.extend([(t.x, t.x), (t.x + t.width, t.x + t.width)]);
+                    y_targets.extend([(t.y, t.y), (t.y + t.height, t.y + t.height)]);
+                }
+            }
+            let (snap_dx, guide_x) = snap_transform_axis(primary.x + dx, primary.width, &x_targets);
+            let (snap_dy, guide_y) =
+                snap_transform_axis(primary.y + dy, primary.height, &y_targets);
+            dx += snap_dx;
+            dy += snap_dy;
+            self.snap_guides = SnapGuides {
+                x: guide_x,
+                y: guide_y,
+            };
+        }
         for (source_id, mut transform) in drag.start_transforms {
             if drag.resize {
                 transform.width += dx;
@@ -815,11 +868,79 @@ impl StudioView {
     }
 
     fn end_preview_drag(&mut self, cx: &mut Context<Self>) {
-        if self.preview_drag.take().is_some() {
+        if let Some(drag) = self.preview_drag.take() {
+            if self.state.scenes != drag.scenes_before {
+                self.undo_stack.push(drag.scenes_before);
+                self.undo_stack.truncate(100);
+                self.redo_stack.clear();
+            }
+            self.snap_guides = SnapGuides::default();
             self.persist_workspace();
             self.status_message = "Updated preview transform".to_owned();
             cx.notify();
         }
+    }
+
+    fn undo_scene_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.undo_stack.pop() {
+            self.redo_stack.push(self.state.scenes.clone());
+            self.state.scenes = previous;
+            self.sync_selected_source();
+            self.persist_workspace();
+            self.status_message = "Undid scene edit".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn redo_scene_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.state.scenes.clone());
+            self.state.scenes = next;
+            self.sync_selected_source();
+            self.persist_workspace();
+            self.status_message = "Redid scene edit".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn arm_transition_fader(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, active_index, count)) = self.active_scene_index()
+            && count > 1
+        {
+            let target = self.state.scenes.scenes()[(active_index + 1) % count]
+                .id
+                .clone();
+            self.dispatch(
+                AppCommand::SelectScene { scene_id: target },
+                "T-bar armed",
+                cx,
+            );
+            self.transition_manual_progress = Some(0.0);
+            cx.notify();
+        }
+    }
+
+    fn adjust_transition_fader(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if let Some(progress) = self.transition_manual_progress.as_mut() {
+            *progress = (*progress + delta).clamp(0.0, 1.0);
+            cx.notify();
+        }
+    }
+
+    fn update_transition_fader_drag(&mut self, pointer_x: f32, cx: &mut Context<Self>) {
+        if let Some((start_x, start_progress)) = self.tbar_drag {
+            self.transition_manual_progress =
+                Some((start_progress + (pointer_x - start_x) / 250.0).clamp(0.0, 1.0));
+            cx.notify();
+        }
+    }
+
+    fn take_transition_fader(&mut self, cx: &mut Context<Self>) {
+        self.transition_manual_progress = None;
+        self.transition_started_at = None;
+        self.persist_workspace();
+        self.status_message = "Transition taken".to_owned();
+        cx.notify();
     }
 
     fn render_preview_drag_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -919,6 +1040,7 @@ impl StudioView {
             return;
         }
         let scene_id = scene.id.clone();
+        let scenes_before = self.state.scenes.clone();
         let mut updated = false;
         for (source_id, mut next) in transforms {
             match op {
@@ -962,6 +1084,11 @@ impl StudioView {
                 .is_ok();
         }
         if updated {
+            if self.state.scenes != scenes_before {
+                self.undo_stack.push(scenes_before);
+                self.undo_stack.truncate(100);
+                self.redo_stack.clear();
+            }
             self.persist_workspace();
             self.status_message = "Updated selected source transforms".to_owned();
         }
@@ -971,6 +1098,14 @@ impl StudioView {
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let cmd_or_ctrl = mods.platform || mods.control;
+        if cmd_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("z") {
+            if mods.shift {
+                self.redo_scene_edit(cx);
+            } else {
+                self.undo_scene_edit(cx);
+            }
+            return;
+        }
         let Some(action) = self
             .hotkeys
             .match_key(&event.keystroke.key, cmd_or_ctrl, mods.shift)
@@ -2007,13 +2142,21 @@ impl StudioView {
             + if self.show_settings { 38.0 } else { 0.0 };
         let avail_h = (f32::from(viewport.height) - 365.0 - extra_bars).max(180.0);
 
-        let stage_rect = fit_aspect_ratio(
+        let viewport_rect = fit_aspect_ratio(
             self.state.config.canvas_width as f32,
             self.state.config.canvas_height as f32,
             0.0,
             0.0,
             avail_w,
             avail_h,
+        );
+        let stage_rect = fit_aspect_ratio(
+            self.state.config.canvas_width as f32,
+            self.state.config.canvas_height as f32,
+            0.0,
+            0.0,
+            viewport_rect.width * self.preview_zoom,
+            viewport_rect.height * self.preview_zoom,
         );
 
         let transition = self.state.scenes.transition;
@@ -2023,6 +2166,7 @@ impl StudioView {
             }
             _ => 1.0,
         };
+        let progress = self.transition_manual_progress.unwrap_or(progress);
 
         let layers = active_scene
             .map(|scene| {
@@ -2363,8 +2507,7 @@ impl StudioView {
             stage
         };
 
-        let zoom_pct =
-            ((stage_rect.width / (self.state.config.canvas_width as f32)) * 100.0).round() as u32;
+        let zoom_pct = (self.preview_zoom * 100.0).round() as u32;
 
         let stage_view = if self.studio_mode {
             let half_w = ((stage_rect.width - 60.0) * 0.5).max(180.0);
@@ -2465,6 +2608,56 @@ impl StudioView {
             compositor_stage.into_any_element()
         };
 
+        let mut preview_viewport = div()
+            .relative()
+            .w(px(viewport_rect.width))
+            .h(px(viewport_rect.height))
+            .overflow_hidden()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                let (dx, dy) = match event.delta {
+                    ScrollDelta::Pixels(point) => (f32::from(point.x), f32::from(point.y)),
+                    ScrollDelta::Lines(point) => (point.x * 24.0, point.y * 24.0),
+                };
+                if event.modifiers.control || event.modifiers.platform {
+                    this.preview_zoom = (this.preview_zoom - dy * 0.002).clamp(0.5, 3.0);
+                } else {
+                    this.preview_pan.0 -= dx;
+                    this.preview_pan.1 -= dy;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(self.preview_pan.0))
+                    .top(px(self.preview_pan.1))
+                    .w(px(stage_rect.width))
+                    .h(px(stage_rect.height))
+                    .child(stage_view),
+            );
+        if let Some(x) = self.snap_guides.x {
+            preview_viewport = preview_viewport.child(
+                div()
+                    .absolute()
+                    .left(px(self.preview_pan.0 + stage_rect.width * x))
+                    .top(px(0.0))
+                    .w(px(1.0))
+                    .h(px(viewport_rect.height))
+                    .bg(rgb(theme::OBS_BLUE_SELECTED)),
+            );
+        }
+        if let Some(y) = self.snap_guides.y {
+            preview_viewport = preview_viewport.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(self.preview_pan.1 + stage_rect.height * y))
+                    .w(px(viewport_rect.width))
+                    .h(px(1.0))
+                    .bg(rgb(theme::OBS_BLUE_SELECTED)),
+            );
+        }
+
         div()
             .flex()
             .flex_1()
@@ -2476,7 +2669,7 @@ impl StudioView {
             .gap(px(4.0))
             .pt(px(8.0))
             .pb(px(4.0))
-            .child(stage_view)
+            .child(preview_viewport)
             .child(
                 div()
                     .flex()
@@ -2566,6 +2759,77 @@ impl StudioView {
                         "↻ Refresh",
                         theme::BG_BUTTON,
                         |this, cx| this.refresh_targets(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-undo",
+                        "↶ Undo",
+                        theme::BG_BUTTON,
+                        |this, cx| this.undo_scene_edit(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-redo",
+                        "↷ Redo",
+                        theme::BG_BUTTON,
+                        |this, cx| this.redo_scene_edit(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-zoom-out",
+                        "−",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.preview_zoom = (this.preview_zoom - 0.1).max(0.5);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{}%", (self.preview_zoom * 100.0).round() as u32)),
+                    )
+                    .child(action_button(
+                        "ctx-zoom-in",
+                        "+",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.preview_zoom = (this.preview_zoom + 0.1).min(3.0);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-pan-left",
+                        "←",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.preview_pan.0 += 24.0;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-pan-right",
+                        "→",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.preview_pan.0 -= 24.0;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-view-reset",
+                        "Reset View",
+                        theme::BG_BUTTON,
+                        |this, cx| {
+                            this.preview_zoom = 1.0;
+                            this.preview_pan = (0.0, 0.0);
+                            cx.notify();
+                        },
                         cx,
                     )),
             )
@@ -3485,6 +3749,96 @@ impl StudioView {
                                     )),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(rgb(theme::TEXT_SECONDARY))
+                                            .child("T-Bar"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(theme::TEXT_PRIMARY))
+                                            .child(format!(
+                                                "{}%",
+                                                (self.transition_manual_progress.unwrap_or(0.0)
+                                                    * 100.0)
+                                                    .round()
+                                                    as u32
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h(px(8.0))
+                                    .w_full()
+                                    .rounded(px(4.0))
+                                    .bg(rgb(theme::BG_INSET))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                            let progress =
+                                                this.transition_manual_progress.unwrap_or(0.0);
+                                            this.tbar_drag =
+                                                Some((f32::from(event.position.x), progress));
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .h(px(8.0))
+                                            .w(px(250.0
+                                                * self.transition_manual_progress.unwrap_or(0.0)))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(theme::OBS_BLUE_SELECTED)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .child(action_button(
+                                        "tbar-arm",
+                                        "Arm Next",
+                                        theme::BG_BUTTON,
+                                        |this, cx| this.arm_transition_fader(cx),
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "tbar-back",
+                                        "−",
+                                        theme::BG_BUTTON,
+                                        |this, cx| this.adjust_transition_fader(-0.1, cx),
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "tbar-forward",
+                                        "+",
+                                        theme::BG_BUTTON,
+                                        |this, cx| this.adjust_transition_fader(0.1, cx),
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "tbar-take",
+                                        "Take",
+                                        theme::OBS_BLUE_SELECTED,
+                                        |this, cx| this.take_transition_fader(cx),
+                                        cx,
+                                    )),
+                            ),
+                    )
                     .child(action_button(
                         "trans-scene-override",
                         &match self
@@ -3703,6 +4057,22 @@ impl StudioView {
     }
 }
 
+fn snap_transform_axis(position: f32, size: f32, targets: &[(f32, f32)]) -> (f32, Option<f32>) {
+    let anchors = [position, position + size * 0.5, position + size];
+    let mut closest: Option<(f32, f32)> = None;
+    for anchor in anchors {
+        for &(target, guide) in targets {
+            let correction = target - anchor;
+            if correction.abs() <= 0.012
+                && closest.is_none_or(|(best, _)| correction.abs() < best.abs())
+            {
+                closest = Some((correction, guide));
+            }
+        }
+    }
+    closest.map_or((0.0, None), |(correction, guide)| (correction, Some(guide)))
+}
+
 fn format_hms(total_secs: u64) -> String {
     let hrs = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
@@ -3763,6 +4133,17 @@ impl gpui::Render for StudioView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(event, cx);
             }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                this.update_transition_fader_drag(f32::from(event.position.x), cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.tbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .flex()

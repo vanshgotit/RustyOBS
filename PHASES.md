@@ -309,15 +309,15 @@ Recording and streaming come after the capture pipeline is stable.
 
 Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](OBS-features.csv):
 
-- **Done:** 51 features
-- **Partial:** 27 features
-- **To do:** 157 features
+- **Done:** 52 features
+- **Partial:** 30 features
+- **To do:** 153 features
 
 | Area | Implemented (`Done`) | Partial (`Partial`) | Pending (`To do`) |
 |---|---|---|---|
 | **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override, nested scenes, scene filters | Missing-file path tracking and directory search API | OBS/Streamlabs/XSplit importers, missing-file UI and replacement flow |
 | **Sources & Transform** | Add/remove/rename/duplicate/lock sources, show/hide, color overlay, edge crop, reorder, multi-select/delete, drag to move, flip, blending modes, position/size/rotation/aspect/center edit, copy/paste/reset transform | Groups, drag resize handles, image alpha/unload behavior, Text/Media/Browser runtimes | Remaining source types and advanced source controls |
-| **Preview & Studio Mode** | Live composed preview, Studio Mode (dual Preview/Program) | — | T-bar, zoom/pan, snapping guides, undo/redo |
+| **Preview & Studio Mode** | Live composed preview, zoom/pan controls and wheel gestures | Snapping guides, scene-edit undo/redo, manual T-bar transition scrubbing | Separate Preview/Program scenes, sensitivity settings, full transition workflow |
 | **Transitions** | Cut, Fade, directional Slide & Swipe (Left/Right/Up/Down), Zoom | Transition list add/remove/preview | Fade to Color, Luma Wipe, Stinger |
 | **Capture & Video Devices** | Display capture, Window capture, cursor show/hide toggle | PipeWire/X11 Linux backends, FFmpeg webcam (`avfoundation`/`dshow`/`v4l2`) | macOS app/Syphon capture, Windows Game/DXGI/WGC selector, DeckLink/AJA |
 | **Audio & Filters** | Microphone capture, per-bus volume slider, mute/unmute, tri-color dB level meters, gain/polarity/sync-offset, noise gate/expander, color correction (gamma/contrast/brightness/saturation/hue/opacity) | Desktop/loopback capture, sample rate resampling, multi-track config, compressor sidechain | Per-app audio, RNNoise/Speex, VST 2/3, 3-band EQ, monitoring device, push-to-talk |
