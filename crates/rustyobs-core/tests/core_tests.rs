@@ -797,3 +797,62 @@ fn phase_9_filters_hotkeys_replay_webcam_vcam_profiles_and_plugin_isolation() {
         vec![("bad-plugin".to_owned(), false, true)]
     );
 }
+
+#[test]
+fn output_frame_compositor_combines_screen_webcam_and_overlay() {
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+
+    state
+        .apply(AppCommand::AddSource {
+            scene_id: scene_id.clone(),
+            name: "Display".to_owned(),
+        })
+        .unwrap();
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id,
+            name: "Facecam".to_owned(),
+            kind: SourceKind::Webcam {
+                device_id: "0".to_owned(),
+            },
+            transform: SourceTransform {
+                x: 0.5,
+                y: 0.5,
+                width: 0.5,
+                height: 0.5,
+                preserve_aspect: true,
+                crop: SourceCrop::default(),
+            },
+        })
+        .unwrap();
+
+    let screen = CapturedFrame {
+        width: 4,
+        height: 4,
+        timestamp_ns: 100,
+        format: PixelFormat::Rgba8,
+        bytes: [10, 20, 30, 255].repeat(16),
+    }
+    .into_shared();
+    let cam = CapturedFrame {
+        width: 2,
+        height: 2,
+        timestamp_ns: 200,
+        format: PixelFormat::Rgba8,
+        bytes: [200, 100, 50, 255].repeat(4),
+    }
+    .into_shared();
+
+    let scene = state.scenes.active_scene().unwrap();
+    let out =
+        PreviewRenderer::compose_output_frame(scene, 8, 8, Some(&screen), Some(&cam)).unwrap();
+    assert_eq!(out.width, 8);
+    assert_eq!(out.height, 8);
+    assert_eq!(out.timestamp_ns, 200);
+    // Top-left pixel comes from screen capture.
+    assert_eq!(&out.bytes[0..4], &[10, 20, 30, 255]);
+    // Bottom-right pixel (7, 7) comes from webcam PiP.
+    let br = ((7 * 8) + 7) * 4;
+    assert_eq!(&out.bytes[br..br + 4], &[200, 100, 50, 255]);
+}

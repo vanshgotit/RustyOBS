@@ -1,10 +1,21 @@
-//! Cross-platform webcam discovery and capture metadata (Phase 9).
+//! Cross-platform webcam discovery and live frame capture (Phase 9).
 
-use std::process::{Command, Stdio};
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 
 use crate::encoder::find_ffmpeg_binary;
+use crate::error::{Result, RustyObsError};
+use crate::video::{CapturedFrame, PixelFormat};
+
+const WEBCAM_WIDTH: u32 = 640;
+const WEBCAM_HEIGHT: u32 = 480;
+const WEBCAM_FPS: u32 = 30;
 
 /// Metadata describing an attached webcam / video capture device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,6 +23,179 @@ pub struct WebcamDeviceInfo {
     pub id: String,
     pub name: String,
     pub backend: &'static str,
+}
+
+/// Live webcam frame capture backend powered by FFmpeg platform input devices.
+#[derive(Debug)]
+pub struct WebcamCaptureBackend {
+    frame_rx: Receiver<CapturedFrame>,
+    frame_tx: Sender<CapturedFrame>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Default for WebcamCaptureBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebcamCaptureBackend {
+    /// Creates a new idle webcam capture backend with a bounded latest-frame queue.
+    #[must_use]
+    pub fn new() -> Self {
+        let (frame_tx, frame_rx) = bounded(1);
+        Self {
+            frame_rx,
+            frame_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    /// Returns `true` if the webcam worker is currently running.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Non-blocking poll for the latest captured webcam frame.
+    #[must_use]
+    pub fn try_recv_frame(&self) -> Option<CapturedFrame> {
+        self.frame_rx.try_recv().ok()
+    }
+
+    /// Starts capturing frames from `device_id` at `640x480 @ 30fps` RGBA.
+    pub fn start(&mut self, device_id: &str) -> Result<()> {
+        self.stop();
+        while self.frame_rx.try_recv().is_ok() {}
+
+        let ffmpeg = find_ffmpeg_binary()?;
+        let mut child = spawn_webcam_ffmpeg(&ffmpeg, device_id)?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            RustyObsError::CaptureFailed("webcam ffmpeg stdout unavailable".to_owned())
+        })?;
+
+        self.stop_flag.store(false, Ordering::Release);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let frame_tx = self.frame_tx.clone();
+        let frame_rx = self.frame_rx.clone();
+
+        let handle = thread::Builder::new()
+            .name("rustyobs-webcam-capture".to_owned())
+            .spawn(move || {
+                run_webcam_loop(child, stdout, &stop_flag, &frame_tx, &frame_rx);
+            })
+            .map_err(|err| {
+                RustyObsError::CaptureFailed(format!("failed to spawn webcam thread: {err}"))
+            })?;
+
+        self.worker = Some(handle);
+        Ok(())
+    }
+
+    /// Stops webcam capture cleanly.
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take()
+            && handle.join().is_err()
+        {
+            tracing::warn!("webcam capture thread panicked on join");
+        }
+    }
+}
+
+impl Drop for WebcamCaptureBackend {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_webcam_ffmpeg(ffmpeg: &std::path::Path, device_id: &str) -> Result<Child> {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+
+    #[cfg(target_os = "macos")]
+    {
+        cmd.arg("-f")
+            .arg("avfoundation")
+            .arg("-framerate")
+            .arg(WEBCAM_FPS.to_string())
+            .arg("-video_size")
+            .arg(format!("{WEBCAM_WIDTH}x{WEBCAM_HEIGHT}"))
+            .arg("-i")
+            .arg(format!("{device_id}:none"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.arg("-f")
+            .arg("dshow")
+            .arg("-framerate")
+            .arg(WEBCAM_FPS.to_string())
+            .arg("-video_size")
+            .arg(format!("{WEBCAM_WIDTH}x{WEBCAM_HEIGHT}"))
+            .arg("-i")
+            .arg(format!("video={device_id}"));
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        cmd.arg("-f")
+            .arg("v4l2")
+            .arg("-framerate")
+            .arg(WEBCAM_FPS.to_string())
+            .arg("-video_size")
+            .arg(format!("{WEBCAM_WIDTH}x{WEBCAM_HEIGHT}"))
+            .arg("-i")
+            .arg(device_id);
+    }
+
+    cmd.arg("-f")
+        .arg("rawvideo")
+        .arg("-pix_fmt")
+        .arg("rgba")
+        .arg("pipe:1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    cmd.spawn().map_err(|err| {
+        RustyObsError::CaptureFailed(format!("failed to start webcam ffmpeg: {err}"))
+    })
+}
+
+fn run_webcam_loop(
+    mut child: Child,
+    mut stdout: std::process::ChildStdout,
+    stop_flag: &AtomicBool,
+    frame_tx: &Sender<CapturedFrame>,
+    frame_rx: &Receiver<CapturedFrame>,
+) {
+    let frame_bytes = (WEBCAM_WIDTH as usize) * (WEBCAM_HEIGHT as usize) * 4;
+    let start = std::time::Instant::now();
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut buf = vec![0_u8; frame_bytes];
+        if stdout.read_exact(&mut buf).is_err() {
+            break;
+        }
+        let frame = CapturedFrame {
+            width: WEBCAM_WIDTH,
+            height: WEBCAM_HEIGHT,
+            timestamp_ns: start.elapsed().as_nanos() as u64,
+            format: PixelFormat::Rgba8,
+            bytes: buf,
+        };
+        if let Err(TrySendError::Full(latest)) = frame_tx.try_send(frame) {
+            let _ = frame_rx.try_recv();
+            let _ = frame_tx.try_send(latest);
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Lists attached webcam devices via FFmpeg platform device enumeration

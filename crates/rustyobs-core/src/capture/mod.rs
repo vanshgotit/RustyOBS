@@ -12,7 +12,7 @@ pub use self::types::{
 };
 pub use self::vcam::{VirtualCameraSink, VirtualCameraState};
 pub use self::webcam::{
-    WebcamDeviceInfo, list_webcam_devices, parse_avfoundation_video_devices,
+    WebcamCaptureBackend, WebcamDeviceInfo, list_webcam_devices, parse_avfoundation_video_devices,
     parse_dshow_video_devices,
 };
 pub use self::xcap_backend::XcapCaptureBackend;

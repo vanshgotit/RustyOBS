@@ -22,8 +22,8 @@ use rustyobs_core::audio::{
 };
 use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo,
-    VirtualCameraSink, VirtualCameraState, WebcamDeviceInfo, WindowInfo, XcapCaptureBackend,
-    list_webcam_devices,
+    VirtualCameraSink, VirtualCameraState, WebcamCaptureBackend, WebcamDeviceInfo, WindowInfo,
+    XcapCaptureBackend, list_webcam_devices,
 };
 use rustyobs_core::config::ProfileManager;
 use rustyobs_core::core::{HotkeyAction, HotkeyMap};
@@ -34,6 +34,7 @@ use rustyobs_core::encoder::{
 use rustyobs_core::plugins::PluginHost;
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
 use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
+use rustyobs_core::video::CapturedFrame;
 use rustyobs_core::{
     AppCommand, AppState, CaptureState, RecordingState, SceneId, SceneTransition, SourceCrop,
     SourceId, SourceKind, SourceTransform, StreamingState, default_config_path,
@@ -65,8 +66,10 @@ pub(crate) struct StudioView {
     hotkeys: HotkeyMap,
     plugins: PluginHost,
     capture_backend: XcapCaptureBackend,
+    webcam_backend: WebcamCaptureBackend,
     audio_engine: CpalAudioEngine,
     recorder: Option<FfmpegRecorder>,
+    recording_dimensions: (u32, u32),
     recording_started_at: Option<Instant>,
     streamer: Option<FfmpegStreamer>,
     stream_config: StreamConfig,
@@ -81,7 +84,10 @@ pub(crate) struct StudioView {
     audio_devices: Vec<AudioDeviceInfo>,
     selected_mic_idx: usize,
     selected_target: Option<CaptureTarget>,
+    latest_screen_frame: Option<Arc<CapturedFrame>>,
+    latest_webcam_frame: Option<Arc<CapturedFrame>>,
     preview_image: Option<Arc<RenderImage>>,
+    webcam_preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
     audio_polling: bool,
     transition_started_at: Option<Instant>,
@@ -136,8 +142,10 @@ impl StudioView {
             hotkeys: HotkeyMap::default(),
             plugins: PluginHost::new(),
             capture_backend,
+            webcam_backend: WebcamCaptureBackend::new(),
             audio_engine,
             recorder: None,
+            recording_dimensions: (1920, 1080),
             recording_started_at: None,
             streamer: None,
             stream_config,
@@ -152,7 +160,10 @@ impl StudioView {
             audio_devices,
             selected_mic_idx: 0,
             selected_target,
+            latest_screen_frame: None,
+            latest_webcam_frame: None,
             preview_image: None,
+            webcam_preview_image: None,
             preview_polling: false,
             audio_polling: false,
             transition_started_at: None,
@@ -392,10 +403,25 @@ impl StudioView {
         self.spawn_preview_loop(cx);
     }
 
+    fn start_webcam_if_needed(&mut self, device_id: &str, cx: &mut Context<Self>) {
+        if !self.webcam_backend.is_active() {
+            match self.webcam_backend.start(device_id) {
+                Ok(()) => {
+                    self.spawn_preview_loop(cx);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to start webcam capture");
+                    self.status_message = err.to_string();
+                }
+            }
+        }
+    }
+
     fn stop_capture_session(&mut self, cx: &mut Context<Self>) {
         if let Err(err) = self.capture_backend.stop() {
             tracing::warn!(error = %err, "error stopping capture backend");
         }
+        self.latest_screen_frame = None;
         if let Some(prev) = self.preview_image.take() {
             cx.drop_image(prev, None);
         }
@@ -417,7 +443,9 @@ impl StudioView {
                 cx.background_executor().timer(PREVIEW_POLL_INTERVAL).await;
 
                 let keep_running = this.update(cx, |view, cx| {
-                    if view.state.capture_state != CaptureState::Active {
+                    let screen_active = view.state.capture_state == CaptureState::Active;
+                    let webcam_active = view.webcam_backend.is_active();
+                    if !screen_active && !webcam_active {
                         view.preview_polling = false;
                         return false;
                     }
@@ -435,35 +463,28 @@ impl StudioView {
                             | CapturePipelineEvent::Error(msg) => {
                                 view.status_message = msg;
                                 view.stop_capture_session(cx);
-                                view.preview_polling = false;
-                                return false;
+                                if !view.webcam_backend.is_active() {
+                                    view.preview_polling = false;
+                                    return false;
+                                }
                             }
                             CapturePipelineEvent::Stopped => {
                                 view.stop_capture_session(cx);
-                                view.preview_polling = false;
-                                return false;
+                                if !view.webcam_backend.is_active() {
+                                    view.preview_polling = false;
+                                    return false;
+                                }
                             }
                         }
                     }
 
+                    let mut frame_updated = false;
                     if let Some(raw_frame) = view.capture_backend.try_recv_frame() {
                         let width = raw_frame.width;
                         let height = raw_frame.height;
                         let shared = raw_frame.into_shared();
-                        if let Some(ref mut recorder) = view.recorder {
-                            recorder.push_shared_video_frame(Arc::clone(&shared));
-                        }
-                        if let Some(ref streamer) = view.streamer {
-                            streamer.push_shared_video_frame(Arc::clone(&shared));
-                        }
-                        if view.replay_active {
-                            view.replay_buffer.push_frame(Arc::clone(&shared));
-                        }
-                        if view.vcam_sink.state() == VirtualCameraState::Active {
-                            view.vcam_sink.publish_frame(Arc::clone(&shared));
-                        }
-
                         let bgra = shared.to_bgra_bytes();
+                        view.latest_screen_frame = Some(shared);
                         if let Some(rgba) = image::RgbaImage::from_raw(width, height, bgra) {
                             let render_img =
                                 Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)]));
@@ -471,6 +492,55 @@ impl StudioView {
                                 cx.drop_image(prev, None);
                             }
                             should_notify = true;
+                            frame_updated = true;
+                        }
+                    }
+
+                    if let Some(cam_frame) = view.webcam_backend.try_recv_frame() {
+                        let width = cam_frame.width;
+                        let height = cam_frame.height;
+                        let shared = cam_frame.into_shared();
+                        let bgra = shared.to_bgra_bytes();
+                        view.latest_webcam_frame = Some(shared);
+                        if let Some(rgba) = image::RgbaImage::from_raw(width, height, bgra) {
+                            let render_img =
+                                Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)]));
+                            if let Some(prev) = view.webcam_preview_image.replace(render_img) {
+                                cx.drop_image(prev, None);
+                            }
+                            should_notify = true;
+                            frame_updated = true;
+                        }
+                    }
+
+                    // Composite the active scene into recording/streaming/replay/vcam outputs.
+                    let needs_output = view.recorder.is_some()
+                        || view.streamer.is_some()
+                        || view.replay_active
+                        || view.vcam_sink.state() == VirtualCameraState::Active;
+                    if (frame_updated || needs_output)
+                        && let Some(scene) = view.state.scenes.active_scene()
+                    {
+                        let (out_w, out_h) = view.recording_dimensions;
+                        if let Some(composed) = PreviewRenderer::compose_output_frame(
+                            scene,
+                            out_w,
+                            out_h,
+                            view.latest_screen_frame.as_ref(),
+                            view.latest_webcam_frame.as_ref(),
+                        ) {
+                            if let Some(ref mut recorder) = view.recorder {
+                                recorder.push_shared_video_frame(Arc::clone(&composed));
+                            }
+                            if let Some(ref streamer) = view.streamer {
+                                streamer.push_shared_video_frame(Arc::clone(&composed));
+                            }
+                            if view.replay_active {
+                                view.replay_buffer.push_frame(Arc::clone(&composed));
+                            }
+                            if view.vcam_sink.state() == VirtualCameraState::Active {
+                                view.vcam_sink.publish_frame(composed);
+                            }
                         }
                     }
 
@@ -781,9 +851,10 @@ impl StudioView {
             return;
         }
 
-        if self.state.capture_state != CaptureState::Active {
+        if self.state.capture_state != CaptureState::Active && !self.webcam_backend.is_active() {
             self.start_capture_session(cx);
-            if self.state.capture_state != CaptureState::Active {
+            if self.state.capture_state != CaptureState::Active && !self.webcam_backend.is_active()
+            {
                 return;
             }
         }
@@ -791,12 +862,17 @@ impl StudioView {
         let metrics = self.capture_backend.metrics();
         let (width, height) = if metrics.last_width > 0 && metrics.last_height > 0 {
             (metrics.last_width, metrics.last_height)
+        } else if let Some(ref screen) = self.latest_screen_frame {
+            (screen.width, screen.height)
+        } else if let Some(ref cam) = self.latest_webcam_frame {
+            (cam.width, cam.height)
         } else {
             (
                 self.state.config.canvas_width,
                 self.state.config.canvas_height,
             )
         };
+        self.recording_dimensions = (width, height);
 
         let include_audio =
             self.audio_engine.is_mic_active() || self.audio_engine.is_system_active();
@@ -1148,6 +1224,9 @@ impl StudioView {
                             "Added capture source",
                             cx,
                         );
+                        if this.state.capture_state != CaptureState::Active {
+                            this.start_capture_session(cx);
+                        }
                     }
                 },
                 cx,
@@ -1167,7 +1246,9 @@ impl StudioView {
                             AppCommand::AddOverlaySource {
                                 scene_id,
                                 name,
-                                kind: SourceKind::Webcam { device_id },
+                                kind: SourceKind::Webcam {
+                                    device_id: device_id.clone(),
+                                },
                                 transform: SourceTransform {
                                     x: 0.70,
                                     y: 0.68,
@@ -1180,6 +1261,7 @@ impl StudioView {
                             "Added webcam source",
                             cx,
                         );
+                        this.start_webcam_if_needed(&device_id, cx);
                     }
                 },
                 cx,
@@ -1403,14 +1485,24 @@ impl StudioView {
                         }
                     }
                     SourceKind::Webcam { device_id } => {
-                        layer_box = layer_box
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .bg(rgb(theme::BG_DOCK))
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(format!("Webcam: {} ({})", layer.name, device_id));
+                        if let Some(ref cam_preview) = self.webcam_preview_image {
+                            let fit = if layer.preserve_aspect {
+                                ObjectFit::Contain
+                            } else {
+                                ObjectFit::Fill
+                            };
+                            layer_box = layer_box
+                                .child(img(Arc::clone(cam_preview)).size_full().object_fit(fit));
+                        } else {
+                            layer_box = layer_box
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(theme::BG_DOCK))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(format!("Webcam: {} ({})", layer.name, device_id));
+                        }
                     }
                     SourceKind::ColorOverlay { color_hex } => {
                         layer_box = layer_box
