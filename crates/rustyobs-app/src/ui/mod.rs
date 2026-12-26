@@ -1630,6 +1630,58 @@ impl StudioView {
                 cx,
             ))
             .child(self.source_menu_button(
+                "add-game-capture-source",
+                "🎮  Windows Game Capture (WGC)",
+                |this, cx| {
+                    #[cfg(target_os = "windows")]
+                    if let Some(window) = this.windows.first().cloned() {
+                        this.selected_target = Some(CaptureTarget::Window { window_id: window.id });
+                        this.add_overlay_source(
+                            format!("Game Capture: {}", window.title),
+                            SourceKind::LiveCapture,
+                            SourceTransform::default(),
+                            cx,
+                        );
+                        this.start_capture_session(cx);
+                    } else {
+                        this.show_toast("No game window found", "Open the game, then refresh capture targets.", true, cx);
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    this.show_toast("Windows only", "Game Capture is available in the Windows build.", true, cx);
+                    this.show_add_source_menu = false;
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-decklink-source",
+                "▣  DeckLink Input",
+                |this, cx| {
+                    let device = this.webcams.iter().find(|device| device.name.to_ascii_lowercase().contains("decklink")).cloned();
+                    if let Some(device) = device {
+                        this.add_overlay_source(device.name.clone(), SourceKind::CaptureCardDevice { device_id: device.id.clone() }, SourceTransform::default(), cx);
+                        this.start_webcam_if_needed(&device.id, cx);
+                    } else {
+                        this.show_toast("No DeckLink input available", "FFmpeg must include DeckLink support and the Blackmagic Desktop Video driver must be installed.", true, cx);
+                    }
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-aja-source",
+                "▣  AJA Input",
+                |this, cx| {
+                    let device = this.webcams.iter().find(|device| device.name.to_ascii_lowercase().contains("aja")).cloned();
+                    if let Some(device) = device {
+                        this.add_overlay_source(device.name.clone(), SourceKind::CaptureCardDevice { device_id: device.id.clone() }, SourceTransform::default(), cx);
+                        this.start_webcam_if_needed(&device.id, cx);
+                    } else {
+                        this.show_toast("No AJA input available", "Install the AJA driver and expose the input through the system video capture interface.", true, cx);
+                    }
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
                 "add-capture-card-source",
                 "▣  Capture Card Device",
                 |this, cx| {
