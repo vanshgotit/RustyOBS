@@ -21,6 +21,18 @@ pub struct AudioFilterConfig {
     /// Audio/video sync offset in milliseconds (`-950..=950`).
     #[serde(default)]
     pub sync_offset_ms: i32,
+    /// Low shelf gain in decibels (`-18.0..=18.0`).
+    #[serde(default)]
+    pub eq_low_db: f32,
+    /// Mid band gain in decibels (`-18.0..=18.0`).
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    /// High shelf gain in decibels (`-18.0..=18.0`).
+    #[serde(default)]
+    pub eq_high_db: f32,
+    /// Enables the three-band equalizer independently of dynamics processing.
+    #[serde(default)]
+    pub eq_enabled: bool,
 }
 
 const fn default_ratio_one() -> f32 {
@@ -37,7 +49,65 @@ impl Default for AudioFilterConfig {
             invert_polarity: false,
             expander_ratio: 1.0,
             sync_offset_ms: 0,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            eq_enabled: false,
         }
+    }
+}
+
+/// Stateful three-band equalizer used across consecutive audio buffers.
+///
+/// The bands are split at 200 Hz and 4 kHz using one-pole filters. Keeping the
+/// filter history here avoids clicks at capture-buffer boundaries.
+#[derive(Debug, Default)]
+pub struct AudioFilterProcessor {
+    low_state: Vec<f32>,
+    high_state: Vec<f32>,
+}
+
+impl AudioFilterProcessor {
+    /// Applies configured EQ followed by the gate, expander, gain, polarity,
+    /// and compressor stages to interleaved audio samples.
+    pub fn process_in_place(
+        &mut self,
+        config: &AudioFilterConfig,
+        samples: &mut [f32],
+        sample_rate_hz: u32,
+        channels: u16,
+    ) {
+        if (!config.enabled && !config.eq_enabled) || channels == 0 || samples.is_empty() {
+            return;
+        }
+
+        if config.eq_enabled {
+            let channel_count = usize::from(channels);
+            if self.low_state.len() != channel_count {
+                self.low_state.resize(channel_count, 0.0);
+                self.high_state.resize(channel_count, 0.0);
+            }
+
+            let rate = sample_rate_hz.max(1) as f32;
+            let low_alpha = 1.0 - (-std::f32::consts::TAU * 200.0 / rate).exp();
+            let high_alpha = 1.0 - (-std::f32::consts::TAU * 4_000.0 / rate).exp();
+            let low_gain = 10.0_f32.powf(config.eq_low_db.clamp(-18.0, 18.0) / 20.0);
+            let mid_gain = 10.0_f32.powf(config.eq_mid_db.clamp(-18.0, 18.0) / 20.0);
+            let high_gain = 10.0_f32.powf(config.eq_high_db.clamp(-18.0, 18.0) / 20.0);
+
+            for (index, sample) in samples.iter_mut().enumerate() {
+                let channel = index % channel_count;
+                let input = *sample;
+                self.low_state[channel] += low_alpha * (input - self.low_state[channel]);
+                self.high_state[channel] += high_alpha * (input - self.high_state[channel]);
+                let low = self.low_state[channel];
+                let mid = self.high_state[channel] - low;
+                let high = input - self.high_state[channel];
+                *sample = low * low_gain + mid * mid_gain + high * high_gain;
+            }
+        }
+
+        config.process_in_place(samples);
     }
 }
 

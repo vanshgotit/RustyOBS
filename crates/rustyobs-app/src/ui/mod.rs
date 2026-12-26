@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathPromptOptions,
-    RenderImage, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Window,
-    div, img, px, rgb,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement,
+    PathPromptOptions, RenderImage, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px, rgb,
 };
 use rustyobs_core::audio::{
-    AudioCaptureEvent, AudioDeviceInfo, AudioFilterConfig, CpalAudioEngine,
+    AudioCaptureEvent, AudioDeviceInfo, AudioFilterConfig, AudioFilterProcessor, CpalAudioEngine,
 };
 use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo,
@@ -102,6 +102,10 @@ pub(crate) struct StudioView {
     capture_backend: XcapCaptureBackend,
     webcam_backend: WebcamCaptureBackend,
     audio_engine: CpalAudioEngine,
+    mic_filter_processor: AudioFilterProcessor,
+    system_filter_processor: AudioFilterProcessor,
+    push_to_talk_enabled: bool,
+    push_to_talk_pressed: bool,
     recorder: Option<FfmpegRecorder>,
     recording_dimensions: (u32, u32),
     recording_started_at: Option<Instant>,
@@ -200,6 +204,10 @@ impl StudioView {
             capture_backend,
             webcam_backend: WebcamCaptureBackend::new(),
             audio_engine,
+            mic_filter_processor: AudioFilterProcessor::default(),
+            system_filter_processor: AudioFilterProcessor::default(),
+            push_to_talk_enabled: false,
+            push_to_talk_pressed: false,
             recorder: None,
             recording_dimensions: (1920, 1080),
             recording_started_at: None,
@@ -421,11 +429,23 @@ impl StudioView {
                         .unwrap_or_default();
 
                     while let Some(mut buf) = view.audio_engine.try_recv_mic_buffer() {
-                        mic_filter.process_in_place(&mut buf.samples);
-                        view.fan_out_audio(buf);
+                        if !view.push_to_talk_enabled || view.push_to_talk_pressed {
+                            view.mic_filter_processor.process_in_place(
+                                &mic_filter,
+                                &mut buf.samples,
+                                buf.sample_rate_hz,
+                                buf.channels,
+                            );
+                            view.fan_out_audio(buf);
+                        }
                     }
                     while let Some(mut buf) = view.audio_engine.try_recv_system_buffer() {
-                        sys_filter.process_in_place(&mut buf.samples);
+                        view.system_filter_processor.process_in_place(
+                            &sys_filter,
+                            &mut buf.samples,
+                            buf.sample_rate_hz,
+                            buf.channels,
+                        );
                         view.fan_out_audio(buf);
                     }
 
@@ -1145,6 +1165,13 @@ impl StudioView {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.push_to_talk_enabled && event.keystroke.key.eq_ignore_ascii_case("space") {
+            if !self.push_to_talk_pressed {
+                self.push_to_talk_pressed = true;
+                cx.notify();
+            }
+            return;
+        }
         let mods = event.keystroke.modifiers;
         let cmd_or_ctrl = mods.platform || mods.control;
         if cmd_or_ctrl && event.keystroke.key.eq_ignore_ascii_case("z") {
@@ -1194,6 +1221,27 @@ impl StudioView {
                 }
             }
         }
+    }
+
+    fn handle_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
+        if self.push_to_talk_enabled
+            && self.push_to_talk_pressed
+            && event.keystroke.key.eq_ignore_ascii_case("space")
+        {
+            self.push_to_talk_pressed = false;
+            cx.notify();
+        }
+    }
+
+    fn toggle_push_to_talk(&mut self, cx: &mut Context<Self>) {
+        self.push_to_talk_enabled = !self.push_to_talk_enabled;
+        self.push_to_talk_pressed = false;
+        self.status_message = if self.push_to_talk_enabled {
+            "Push-to-talk enabled: hold Space while the studio is focused".to_owned()
+        } else {
+            "Push-to-talk disabled".to_owned()
+        };
+        cx.notify();
     }
 
     fn cycle_encoder_profile(&mut self, cx: &mut Context<Self>) {
@@ -3425,6 +3473,33 @@ impl StudioView {
                 let inc_id = ch.id.clone();
                 let mute_id = ch.id.clone();
                 let filter_id = ch.id.clone();
+                let eq_id = ch.id.clone();
+                let mut eq_low_down = ch.filter;
+                eq_low_down.eq_enabled = true;
+                eq_low_down.eq_low_db = (eq_low_down.eq_low_db - 3.0).max(-18.0);
+                let mut eq_low_up = ch.filter;
+                eq_low_up.eq_enabled = true;
+                eq_low_up.eq_low_db = (eq_low_up.eq_low_db + 3.0).min(18.0);
+                let mut eq_mid_down = ch.filter;
+                eq_mid_down.eq_enabled = true;
+                eq_mid_down.eq_mid_db = (eq_mid_down.eq_mid_db - 3.0).max(-18.0);
+                let mut eq_mid_up = ch.filter;
+                eq_mid_up.eq_enabled = true;
+                eq_mid_up.eq_mid_db = (eq_mid_up.eq_mid_db + 3.0).min(18.0);
+                let mut eq_high_down = ch.filter;
+                eq_high_down.eq_enabled = true;
+                eq_high_down.eq_high_db = (eq_high_down.eq_high_db - 3.0).max(-18.0);
+                let mut eq_high_up = ch.filter;
+                eq_high_up.eq_enabled = true;
+                eq_high_up.eq_high_db = (eq_high_up.eq_high_db + 3.0).min(18.0);
+                let eq_low_up_id = ch.id.clone();
+                let eq_mid_down_id = ch.id.clone();
+                let eq_mid_up_id = ch.id.clone();
+                let eq_high_down_id = ch.id.clone();
+                let eq_high_up_id = ch.id.clone();
+                let eq_low_label = format!("L {}", ch.filter.eq_low_db as i32);
+                let eq_mid_label = format!("M {}", ch.filter.eq_mid_db as i32);
+                let eq_high_label = format!("H {}", ch.filter.eq_high_db as i32);
                 let current_vol = ch.volume_percent;
                 let next_muted = !ch.muted;
                 let next_filter = AudioFilterConfig {
@@ -3630,6 +3705,115 @@ impl StudioView {
                                 "-60   -54   -48   -42   -36   -30   -24   -18   -12    -6     0",
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .ml(px(30.0))
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child("EQ dB"),
+                            )
+                            .child(action_button(
+                                ("eq-low-down", idx),
+                                &eq_low_label,
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_id.clone(),
+                                            filter: eq_low_down,
+                                        },
+                                        "Adjusted low EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                ("eq-low-up", idx),
+                                "+",
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_low_up_id.clone(),
+                                            filter: eq_low_up,
+                                        },
+                                        "Adjusted low EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                ("eq-mid-down", idx),
+                                &eq_mid_label,
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_mid_down_id.clone(),
+                                            filter: eq_mid_down,
+                                        },
+                                        "Adjusted mid EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                ("eq-mid-up", idx),
+                                "+",
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_mid_up_id.clone(),
+                                            filter: eq_mid_up,
+                                        },
+                                        "Adjusted mid EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                ("eq-high-down", idx),
+                                &eq_high_label,
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_high_down_id.clone(),
+                                            filter: eq_high_down,
+                                        },
+                                        "Adjusted high EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
+                            .child(action_button(
+                                ("eq-high-up", idx),
+                                "+",
+                                theme::BG_BUTTON,
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetAudioFilter {
+                                            channel_id: eq_high_up_id.clone(),
+                                            filter: eq_high_up,
+                                        },
+                                        "Adjusted high EQ",
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            )),
+                    )
             })
             .collect();
 
@@ -3679,6 +3863,25 @@ impl StudioView {
                             theme::BG_BUTTON
                         },
                         |this, cx| this.toggle_system_audio(cx),
+                        cx,
+                    ))
+                    .child(action_button(
+                        "audio-ptt-toggle",
+                        if self.push_to_talk_enabled {
+                            if self.push_to_talk_pressed {
+                                "PTT: TALK"
+                            } else {
+                                "PTT: HOLD SPACE"
+                            }
+                        } else {
+                            "PTT: OFF"
+                        },
+                        if self.push_to_talk_enabled {
+                            theme::OBS_BLUE_SELECTED
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| this.toggle_push_to_talk(cx),
                         cx,
                     )),
             );
@@ -4233,6 +4436,9 @@ impl gpui::Render for StudioView {
             .text_color(rgb(theme::TEXT_PRIMARY))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(event, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _window, cx| {
+                this.handle_key_up(event, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.update_transition_fader_drag(f32::from(event.position.x), cx);

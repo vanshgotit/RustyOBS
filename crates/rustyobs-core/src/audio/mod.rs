@@ -10,7 +10,7 @@ use crate::core::AudioChannelId;
 use crate::error::{Result, RustyObsError};
 
 pub use self::engine::CpalAudioEngine;
-pub use self::filters::AudioFilterConfig;
+pub use self::filters::{AudioFilterConfig, AudioFilterProcessor};
 pub use self::pipeline::{
     AudioBuffer, AudioCaptureEvent, AudioRingBuffer, AudioSampleFormat, compute_peak_percent,
     resample_linear,

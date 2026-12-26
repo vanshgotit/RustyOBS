@@ -20,8 +20,9 @@ pub mod video;
 
 pub use crate::app::AppState;
 pub use crate::audio::{
-    AudioBuffer, AudioCaptureEvent, AudioChannel, AudioDeviceInfo, AudioFilterConfig, AudioMixer,
-    AudioRingBuffer, AudioSampleFormat, CpalAudioEngine, compute_peak_percent, resample_linear,
+    AudioBuffer, AudioCaptureEvent, AudioChannel, AudioDeviceInfo, AudioFilterConfig,
+    AudioFilterProcessor, AudioMixer, AudioRingBuffer, AudioSampleFormat, CpalAudioEngine,
+    compute_peak_percent, resample_linear,
 };
 pub use crate::config::{
     AppConfig, CONFIG_SCHEMA_VERSION, ProfileManager, StudioProfile, default_config_dir,
