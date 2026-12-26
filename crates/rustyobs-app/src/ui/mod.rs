@@ -36,6 +36,7 @@ use rustyobs_core::encoder::{
 };
 use rustyobs_core::plugins::PluginHost;
 use rustyobs_core::renderer::{PreviewRenderer, fit_aspect_ratio};
+use rustyobs_core::scenes::GameCaptureBackend;
 use rustyobs_core::streaming::{FfmpegStreamer, SecretKey, StreamConfig};
 use rustyobs_core::video::{CapturedFrame, VideoFilterConfig};
 use rustyobs_core::{
@@ -132,7 +133,7 @@ pub(crate) struct StudioView {
     hotkeys: HotkeyMap,
     plugins: PluginHost,
     capture_backend: XcapCaptureBackend,
-    webcam_backend: WebcamCaptureBackend,
+    webcam_backends: HashMap<String, WebcamCaptureBackend>,
     syphon_backend: SyphonCaptureBackend,
     audio_engine: CpalAudioEngine,
     mic_filter_processor: AudioFilterProcessor,
@@ -158,10 +159,12 @@ pub(crate) struct StudioView {
     selected_target: Option<CaptureTarget>,
     latest_screen_frame: Option<Arc<CapturedFrame>>,
     latest_webcam_frame: Option<Arc<CapturedFrame>>,
+    latest_webcam_frames: HashMap<String, Arc<CapturedFrame>>,
     latest_syphon_frames: HashMap<String, Arc<CapturedFrame>>,
     preview_image: Option<Arc<RenderImage>>,
     composed_preview_image: Option<Arc<RenderImage>>,
     webcam_preview_image: Option<Arc<RenderImage>>,
+    webcam_preview_images: HashMap<String, Arc<RenderImage>>,
     syphon_preview_images: HashMap<String, Arc<RenderImage>>,
     preview_polling: bool,
     slideshow_polling: bool,
@@ -249,7 +252,7 @@ impl StudioView {
             hotkeys: HotkeyMap::default(),
             plugins: PluginHost::new(),
             capture_backend,
-            webcam_backend: WebcamCaptureBackend::new(),
+            webcam_backends: HashMap::new(),
             syphon_backend: SyphonCaptureBackend::default(),
             audio_engine,
             mic_filter_processor: AudioFilterProcessor::default(),
@@ -275,10 +278,12 @@ impl StudioView {
             selected_target,
             latest_screen_frame: None,
             latest_webcam_frame: None,
+            latest_webcam_frames: HashMap::new(),
             latest_syphon_frames: HashMap::new(),
             preview_image: None,
             composed_preview_image: None,
             webcam_preview_image: None,
+            webcam_preview_images: HashMap::new(),
             syphon_preview_images: HashMap::new(),
             preview_polling: false,
             slideshow_polling: false,
@@ -326,26 +331,47 @@ impl StudioView {
 
     /// Reconnects enabled capture sources from the active saved scene on launch.
     fn restore_capture_sources(&mut self, cx: &mut Context<Self>) {
-        let (needs_display, webcam_id, audio_id, system_audio, has_slideshow, syphon_sources) =
+        let (
+            needs_display,
+            live_target,
+            webcam_ids,
+            audio_id,
+            system_audio,
+            has_slideshow,
+            syphon_sources,
+        ) =
             self.state
                 .scenes
                 .active_scene()
                 .map(|scene| {
-                    let needs_display = scene.sources.iter().any(|source| {
-                        source.enabled && matches!(source.kind, SourceKind::LiveCapture)
-                    });
-                    let webcam_id = scene.sources.iter().find_map(|source| {
-                        if !source.enabled {
-                            return None;
-                        }
-                        match &source.kind {
-                            SourceKind::Webcam { device_id }
-                            | SourceKind::CaptureCardDevice { device_id } => {
-                                Some(device_id.clone())
+                    let live_target = scene.sources.iter().find_map(|source| {
+                        if source.enabled {
+                            if let SourceKind::GameCapture { window_id, backend } = source.kind {
+                                return Some(CaptureTarget::GameWindow { window_id, backend });
                             }
-                            _ => None,
                         }
+                        None
                     });
+                    let needs_display = live_target.is_some()
+                        || scene.sources.iter().any(|source| {
+                            source.enabled && matches!(source.kind, SourceKind::LiveCapture)
+                        });
+                    let webcam_ids = scene
+                        .sources
+                        .iter()
+                        .filter_map(|source| {
+                            if !source.enabled {
+                                return None;
+                            }
+                            match &source.kind {
+                                SourceKind::Webcam { device_id }
+                                | SourceKind::CaptureCardDevice { device_id } => {
+                                    Some(device_id.clone())
+                                }
+                                _ => None,
+                            }
+                        })
+                        .collect::<Vec<_>>();
                     let audio_id = scene.sources.iter().find_map(|source| {
                         if !source.enabled {
                             return None;
@@ -382,19 +408,23 @@ impl StudioView {
                         .collect::<Vec<_>>();
                     (
                         needs_display,
-                        webcam_id,
+                        live_target,
+                        webcam_ids,
                         audio_id,
                         system_audio,
                         has_slideshow,
                         syphon_sources,
                     )
                 })
-                .unwrap_or((false, None, None, false, false, Vec::new()));
+                .unwrap_or((false, None, Vec::new(), None, false, false, Vec::new()));
 
+        if let Some(target) = live_target {
+            self.selected_target = Some(target);
+        }
         if needs_display {
             self.start_capture_session(cx);
         }
-        if let Some(device_id) = webcam_id {
+        for device_id in webcam_ids {
             if self.webcams.iter().any(|device| device.id == device_id) {
                 self.start_webcam_if_needed(&device_id, cx);
             } else {
@@ -815,9 +845,15 @@ impl StudioView {
     }
 
     fn start_webcam_if_needed(&mut self, device_id: &str, cx: &mut Context<Self>) {
-        if !self.webcam_backend.is_active() {
-            match self.webcam_backend.start(device_id) {
+        if !self
+            .webcam_backends
+            .get(device_id)
+            .is_some_and(WebcamCaptureBackend::is_active)
+        {
+            let mut backend = WebcamCaptureBackend::new();
+            match backend.start(device_id) {
                 Ok(()) => {
+                    self.webcam_backends.insert(device_id.to_owned(), backend);
                     self.spawn_preview_loop(cx);
                 }
                 Err(err) => {
@@ -855,7 +891,10 @@ impl StudioView {
 
                 let keep_running = this.update(cx, |view, cx| {
                     let screen_active = view.state.capture_state == CaptureState::Active;
-                    let webcam_active = view.webcam_backend.is_active();
+                    let webcam_active = view
+                        .webcam_backends
+                        .values()
+                        .any(WebcamCaptureBackend::is_active);
                     let syphon_active = view.syphon_backend.is_active();
                     if !screen_active && !webcam_active && !syphon_active {
                         view.preview_polling = false;
@@ -875,14 +914,22 @@ impl StudioView {
                             | CapturePipelineEvent::Error(msg) => {
                                 view.status_message = msg;
                                 view.stop_capture_session(cx);
-                                if !view.webcam_backend.is_active() {
+                                if !view
+                                    .webcam_backends
+                                    .values()
+                                    .any(WebcamCaptureBackend::is_active)
+                                {
                                     view.preview_polling = false;
                                     return false;
                                 }
                             }
                             CapturePipelineEvent::Stopped => {
                                 view.stop_capture_session(cx);
-                                if !view.webcam_backend.is_active() {
+                                if !view
+                                    .webcam_backends
+                                    .values()
+                                    .any(WebcamCaptureBackend::is_active)
+                                {
                                     view.preview_polling = false;
                                     return false;
                                 }
@@ -890,9 +937,15 @@ impl StudioView {
                         }
                     }
 
-                    while let Some(err_msg) = view.webcam_backend.try_recv_error() {
-                        view.status_message = err_msg;
-                        should_notify = true;
+                    let mut webcam_frames = Vec::new();
+                    for (device_id, backend) in &view.webcam_backends {
+                        while let Some(err_msg) = backend.try_recv_error() {
+                            view.status_message = format!("{device_id}: {err_msg}");
+                            should_notify = true;
+                        }
+                        if let Some(frame) = backend.try_recv_frame() {
+                            webcam_frames.push((device_id.clone(), frame));
+                        }
                     }
 
                     let mut frame_updated = false;
@@ -913,18 +966,24 @@ impl StudioView {
                         }
                     }
 
-                    if let Some(cam_frame) = view.webcam_backend.try_recv_frame() {
+                    for (device_id, cam_frame) in webcam_frames {
                         let width = cam_frame.width;
                         let height = cam_frame.height;
                         let shared = cam_frame.into_shared();
                         let bgra = shared.to_bgra_bytes();
-                        view.latest_webcam_frame = Some(shared);
+                        view.latest_webcam_frames
+                            .insert(device_id.clone(), Arc::clone(&shared));
+                        view.latest_webcam_frame = Some(Arc::clone(&shared));
                         if let Some(rgba) = image::RgbaImage::from_raw(width, height, bgra) {
                             let render_img =
                                 Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)]));
-                            if let Some(prev) = view.webcam_preview_image.replace(render_img) {
+                            if let Some(prev) = view
+                                .webcam_preview_images
+                                .insert(device_id, Arc::clone(&render_img))
+                            {
                                 cx.drop_image(prev, None);
                             }
+                            view.webcam_preview_image = Some(render_img);
                             should_notify = true;
                             frame_updated = true;
                         }
@@ -971,13 +1030,14 @@ impl StudioView {
                     {
                         let (out_w, out_h) = view.recording_dimensions;
                         if let Some(composed) =
-                            PreviewRenderer::compose_collection_output_frame_with_syphon(
+                            PreviewRenderer::compose_collection_output_frame_with_sources(
                                 &view.state.scenes,
                                 &scene_id,
                                 out_w,
                                 out_h,
                                 view.latest_screen_frame.as_ref(),
                                 view.latest_webcam_frame.as_ref(),
+                                &view.latest_webcam_frames,
                                 &view.latest_syphon_frames,
                             )
                         {
@@ -1029,13 +1089,14 @@ impl StudioView {
                         let mut tiles = Vec::new();
                         for scene in view.state.scenes.scenes().iter().take(12) {
                             let Some(frame) =
-                                PreviewRenderer::compose_collection_output_frame_with_syphon(
+                                PreviewRenderer::compose_collection_output_frame_with_sources(
                                     &view.state.scenes,
                                     &scene.id,
                                     320,
                                     180,
                                     view.latest_screen_frame.as_ref(),
                                     view.latest_webcam_frame.as_ref(),
+                                    &view.latest_webcam_frames,
                                     &view.latest_syphon_frames,
                                 )
                             else {
@@ -1446,6 +1507,61 @@ impl StudioView {
         cx.notify();
     }
 
+    fn add_game_capture_source(&mut self, backend: GameCaptureBackend, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(window_id) = self
+                .selected_target
+                .as_ref()
+                .and_then(|target| match target {
+                    CaptureTarget::Window { window_id }
+                    | CaptureTarget::GameWindow { window_id, .. } => Some(*window_id),
+                    CaptureTarget::Display { .. } => None,
+                })
+                && let Some(window) = self.windows.iter().find(|w| w.id == window_id).cloned()
+            {
+                let backend_label = match backend {
+                    GameCaptureBackend::Wgc => "WGC",
+                    GameCaptureBackend::Dxgi => "DXGI",
+                };
+                self.selected_target = Some(CaptureTarget::GameWindow {
+                    window_id: window.id,
+                    backend,
+                });
+                self.add_overlay_source(
+                    format!("Game Capture ({backend_label}): {}", window.title),
+                    SourceKind::GameCapture {
+                        window_id: window.id,
+                        backend,
+                    },
+                    SourceTransform::default(),
+                    cx,
+                );
+                self.start_capture_session(cx);
+            } else {
+                self.show_settings = true;
+                self.show_toast(
+                    "Select a game window",
+                    "Choose a window from Capture Targets, then add Game Capture.",
+                    true,
+                    cx,
+                );
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = backend;
+            self.show_toast(
+                "Windows only",
+                "Game Capture is available in the Windows build.",
+                true,
+                cx,
+            );
+        }
+        self.show_add_source_menu = false;
+        cx.notify();
+    }
+
     fn add_audio_input_source(&mut self, cx: &mut Context<Self>) {
         let Some(device) = self.audio_devices.get(self.selected_mic_idx).cloned() else {
             self.show_toast(
@@ -1630,26 +1746,18 @@ impl StudioView {
                 cx,
             ))
             .child(self.source_menu_button(
-                "add-game-capture-source",
+                "add-game-capture-wgc",
                 "🎮  Windows Game Capture (WGC)",
                 |this, cx| {
-                    #[cfg(target_os = "windows")]
-                    if let Some(window) = this.windows.first().cloned() {
-                        this.selected_target = Some(CaptureTarget::Window { window_id: window.id });
-                        this.add_overlay_source(
-                            format!("Game Capture: {}", window.title),
-                            SourceKind::LiveCapture,
-                            SourceTransform::default(),
-                            cx,
-                        );
-                        this.start_capture_session(cx);
-                    } else {
-                        this.show_toast("No game window found", "Open the game, then refresh capture targets.", true, cx);
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    this.show_toast("Windows only", "Game Capture is available in the Windows build.", true, cx);
-                    this.show_add_source_menu = false;
-                    cx.notify();
+                    this.add_game_capture_source(GameCaptureBackend::Wgc, cx);
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-game-capture-dxgi",
+                "🎮  Windows Game Capture (DXGI)",
+                |this, cx| {
+                    this.add_game_capture_source(GameCaptureBackend::Dxgi, cx);
                 },
                 cx,
             ))
@@ -2347,9 +2455,18 @@ impl StudioView {
             return;
         }
 
-        if self.state.capture_state != CaptureState::Active && !self.webcam_backend.is_active() {
+        if self.state.capture_state != CaptureState::Active
+            && !self
+                .webcam_backends
+                .values()
+                .any(WebcamCaptureBackend::is_active)
+        {
             self.start_capture_session(cx);
-            if self.state.capture_state != CaptureState::Active && !self.webcam_backend.is_active()
+            if self.state.capture_state != CaptureState::Active
+                && !self
+                    .webcam_backends
+                    .values()
+                    .any(WebcamCaptureBackend::is_active)
             {
                 return;
             }
@@ -2650,6 +2767,7 @@ impl StudioView {
                         let source_locked = source.locked;
                         let icon = match source.kind {
                             SourceKind::LiveCapture => "🖥",
+                            SourceKind::GameCapture { .. } => "🎮",
                             SourceKind::AudioInput { .. } => "🎙",
                             SourceKind::SystemAudio => "🔊",
                             SourceKind::Webcam { .. } => "📷",
@@ -3031,13 +3149,14 @@ impl StudioView {
         let fallback_preview = if composite_required && composite_preview.is_none() {
             active_scene
                 .and_then(|scene| {
-                    PreviewRenderer::compose_collection_output_frame_with_syphon(
+                    PreviewRenderer::compose_collection_output_frame_with_sources(
                         &self.state.scenes,
                         &scene.id,
                         stage_rect.width.max(1.0) as u32,
                         stage_rect.height.max(1.0) as u32,
                         self.latest_screen_frame.as_ref(),
                         self.latest_webcam_frame.as_ref(),
+                        &self.latest_webcam_frames,
                         &self.latest_syphon_frames,
                     )
                 })
@@ -3224,7 +3343,7 @@ impl StudioView {
 
                 match layer.kind {
                     SourceKind::AudioInput { .. } | SourceKind::SystemAudio => {}
-                    SourceKind::LiveCapture => {
+                    SourceKind::LiveCapture | SourceKind::GameCapture { .. } => {
                         if let Some(ref preview) = self.preview_image {
                             let fit = if layer.preserve_aspect {
                                 ObjectFit::Contain
@@ -3246,7 +3365,7 @@ impl StudioView {
                     }
                     SourceKind::Webcam { device_id }
                     | SourceKind::CaptureCardDevice { device_id } => {
-                        if let Some(ref cam_preview) = self.webcam_preview_image {
+                        if let Some(cam_preview) = self.webcam_preview_images.get(&device_id) {
                             let fit = if layer.preserve_aspect {
                                 ObjectFit::Contain
                             } else {
@@ -3942,7 +4061,12 @@ impl StudioView {
 
         for (idx, w) in self.windows.iter().enumerate() {
             let target = CaptureTarget::Window { window_id: w.id };
-            let is_selected = self.selected_target.as_ref() == Some(&target);
+            let is_selected = matches!(
+                self.selected_target,
+                Some(CaptureTarget::Window { window_id })
+                    | Some(CaptureTarget::GameWindow { window_id, .. })
+                    if window_id == w.id
+            );
             let short_title: String = w.title.chars().take(22).collect();
             let short_app: String = w.app_name.chars().take(12).collect();
             let label = format!(

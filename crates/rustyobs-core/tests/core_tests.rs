@@ -1345,3 +1345,125 @@ fn image_and_text_sources_are_composited() {
     );
     let _ = std::fs::remove_dir_all(temp_root);
 }
+
+#[test]
+fn game_capture_persistence_and_per_device_capture_card_frames() {
+    use rustyobs_core::SceneCollection;
+    use rustyobs_core::capture::{CaptureConfig, CaptureTarget};
+    use rustyobs_core::scenes::GameCaptureBackend;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    // 1. GameCapture persists window_id and backend (WGC vs DXGI) across TOML roundtrip.
+    let mut state = AppState::default();
+    let scene_id = state.scenes.active_scene_id().unwrap().clone();
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "Game (DXGI)".to_owned(),
+            kind: SourceKind::GameCapture {
+                window_id: 4242,
+                backend: GameCaptureBackend::Dxgi,
+            },
+            transform: SourceTransform::default(),
+        })
+        .unwrap();
+
+    let serialized = state.scenes.to_toml_string().unwrap();
+    let restored = SceneCollection::from_toml_str(&serialized).unwrap();
+    let restored_src = &restored.active_scene().unwrap().sources[0];
+    assert_eq!(
+        restored_src.kind,
+        SourceKind::GameCapture {
+            window_id: 4242,
+            backend: GameCaptureBackend::Dxgi,
+        }
+    );
+
+    // CaptureConfig accepts both Wgc and Dxgi GameWindow targets.
+    for backend in [GameCaptureBackend::Wgc, GameCaptureBackend::Dxgi] {
+        let cfg = CaptureConfig {
+            target: CaptureTarget::GameWindow {
+                window_id: 4242,
+                backend,
+            },
+            target_fps: 60,
+            show_cursor: true,
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    // 2. Multiple CaptureCardDevice / Webcam sources render their own per-device frames.
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "DeckLink".to_owned(),
+            kind: SourceKind::CaptureCardDevice {
+                device_id: "decklink-1".to_owned(),
+            },
+            transform: SourceTransform {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+                ..SourceTransform::default()
+            },
+        })
+        .unwrap();
+    state
+        .apply(AppCommand::AddOverlaySource {
+            scene_id: scene_id.clone(),
+            name: "AJA".to_owned(),
+            kind: SourceKind::CaptureCardDevice {
+                device_id: "aja-2".to_owned(),
+            },
+            transform: SourceTransform {
+                x: 0.5,
+                y: 0.0,
+                width: 0.5,
+                height: 1.0,
+                ..SourceTransform::default()
+            },
+        })
+        .unwrap();
+
+    let decklink_frame = CapturedFrame {
+        width: 2,
+        height: 2,
+        timestamp_ns: 100,
+        format: PixelFormat::Rgba8,
+        bytes: [10, 200, 30, 255].repeat(4),
+    }
+    .into_shared();
+    let aja_frame = CapturedFrame {
+        width: 2,
+        height: 2,
+        timestamp_ns: 150,
+        format: PixelFormat::Rgba8,
+        bytes: [220, 40, 80, 255].repeat(4),
+    }
+    .into_shared();
+
+    let mut device_frames = HashMap::new();
+    device_frames.insert("decklink-1".to_owned(), Arc::clone(&decklink_frame));
+    device_frames.insert("aja-2".to_owned(), Arc::clone(&aja_frame));
+
+    let syphon_frames = HashMap::new();
+    let out = PreviewRenderer::compose_collection_output_frame_with_sources(
+        &state.scenes,
+        &scene_id,
+        8,
+        4,
+        None,
+        None,
+        &device_frames,
+        &syphon_frames,
+    )
+    .unwrap();
+
+    // Left half (x=1, y=1) must come from DeckLink, right half (x=6, y=1) from AJA.
+    let left_idx = (8 + 1) * 4;
+    let right_idx = (8 + 6) * 4;
+    assert_eq!(&out.bytes[left_idx..left_idx + 4], &[10, 200, 30, 255]);
+    assert_eq!(&out.bytes[right_idx..right_idx + 4], &[220, 40, 80, 255]);
+}

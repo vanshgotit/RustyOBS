@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, RustyObsError};
+use crate::scenes::GameCaptureBackend;
 
 /// Metadata describing an available display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,8 +30,16 @@ pub struct WindowInfo {
 /// What a capture session should capture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureTarget {
-    Display { display_id: u32 },
-    Window { window_id: u32 },
+    Display {
+        display_id: u32,
+    },
+    Window {
+        window_id: u32,
+    },
+    GameWindow {
+        window_id: u32,
+        backend: GameCaptureBackend,
+    },
 }
 
 /// Configuration for a capture session.

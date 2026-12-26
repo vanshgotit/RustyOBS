@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Result, RustyObsError};
-use crate::video::{CapturedFrame, PixelFormat};
+use crate::video::CapturedFrame;
+#[cfg(target_os = "macos")]
+use crate::video::PixelFormat;
 
 /// A currently announced Syphon server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,14 +52,14 @@ impl SyphonCaptureBackend {
     pub fn list_servers() -> Vec<SyphonServerInfo> {
         #[cfg(target_os = "macos")]
         {
-            return syphon_core::SyphonServerDirectory::servers()
+            syphon_core::SyphonServerDirectory::servers()
                 .into_iter()
                 .map(|server| SyphonServerInfo {
                     uuid: server.uuid,
                     name: server.name,
                     app_name: server.app_name,
                 })
-                .collect();
+                .collect()
         }
         #[cfg(not(target_os = "macos"))]
         Vec::new()

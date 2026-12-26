@@ -329,6 +329,7 @@ impl PreviewRenderer {
             webcam_frame,
             &HashMap::new(),
             &HashMap::new(),
+            &HashMap::new(),
         )
     }
 
@@ -364,6 +365,31 @@ impl PreviewRenderer {
         webcam_frame: Option<&Arc<CapturedFrame>>,
         syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
     ) -> Option<Arc<CapturedFrame>> {
+        Self::compose_collection_output_frame_with_sources(
+            collection,
+            scene_id,
+            out_width,
+            out_height,
+            screen_frame,
+            webcam_frame,
+            &HashMap::new(),
+            syphon_frames,
+        )
+    }
+
+    /// Composes a collection with individual frames for camera and capture-card sources.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_collection_output_frame_with_sources(
+        collection: &SceneCollection,
+        scene_id: &SceneId,
+        out_width: u32,
+        out_height: u32,
+        screen_frame: Option<&Arc<CapturedFrame>>,
+        webcam_frame: Option<&Arc<CapturedFrame>>,
+        device_frames: &HashMap<String, Arc<CapturedFrame>>,
+        syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
+    ) -> Option<Arc<CapturedFrame>> {
         Self::compose_collection_scene(
             collection,
             scene_id,
@@ -371,11 +397,13 @@ impl PreviewRenderer {
             out_height,
             screen_frame,
             webcam_frame,
+            device_frames,
             syphon_frames,
             &mut Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compose_collection_scene(
         collection: &SceneCollection,
         scene_id: &SceneId,
@@ -383,6 +411,7 @@ impl PreviewRenderer {
         out_height: u32,
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
+        device_frames: &HashMap<String, Arc<CapturedFrame>>,
         syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
         visited: &mut Vec<SceneId>,
     ) -> Option<Arc<CapturedFrame>> {
@@ -403,6 +432,7 @@ impl PreviewRenderer {
                     out_height,
                     screen_frame,
                     webcam_frame,
+                    device_frames,
                     syphon_frames,
                     visited,
                 )
@@ -417,17 +447,20 @@ impl PreviewRenderer {
             out_height,
             screen_frame,
             webcam_frame,
+            device_frames,
             &nested,
             syphon_frames,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compose_output_frame_with_nested(
         scene: &Scene,
         out_width: u32,
         out_height: u32,
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
+        device_frames: &HashMap<String, Arc<CapturedFrame>>,
         nested_frames: &HashMap<SourceId, Arc<CapturedFrame>>,
         syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
     ) -> Option<Arc<CapturedFrame>> {
@@ -480,7 +513,10 @@ impl PreviewRenderer {
         if enabled_count == 1
             && scene.filters.iter().all(|filter| !filter.enabled)
             && let Some(src) = scene.sources.iter().find(|s| s.enabled)
-            && matches!(src.kind, SourceKind::LiveCapture)
+            && matches!(
+                src.kind,
+                SourceKind::LiveCapture | SourceKind::GameCapture { .. }
+            )
             && src.blend_mode == BlendMode::Normal
             && src.transform == SourceTransform::default()
             && let Some(frame) = screen_frame
@@ -499,7 +535,7 @@ impl PreviewRenderer {
         let mut latest_ts = 0_u64;
         for layer in layers {
             match layer.kind.clone() {
-                SourceKind::LiveCapture => {
+                SourceKind::LiveCapture | SourceKind::GameCapture { .. } => {
                     if let Some(frame) = screen_frame {
                         latest_ts = latest_ts.max(frame.timestamp_ns);
                         blit_scaled_rgba(
@@ -512,8 +548,11 @@ impl PreviewRenderer {
                     }
                 }
                 SourceKind::AudioInput { .. } | SourceKind::SystemAudio => {}
-                SourceKind::Webcam { .. } | SourceKind::CaptureCardDevice { .. } => {
-                    if let Some(frame) = webcam_frame {
+                SourceKind::Webcam { device_id } | SourceKind::CaptureCardDevice { device_id } => {
+                    let source_frame = device_frames
+                        .get(&device_id)
+                        .or_else(|| device_frames.is_empty().then_some(webcam_frame).flatten());
+                    if let Some(frame) = source_frame {
                         latest_ts = latest_ts.max(frame.timestamp_ns);
                         blit_scaled_rgba(
                             frame,

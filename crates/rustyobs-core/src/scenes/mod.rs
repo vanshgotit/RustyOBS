@@ -252,6 +252,12 @@ impl Default for SceneTransition {
 pub enum SourceKind {
     #[default]
     LiveCapture,
+    /// A Windows game window captured with the selected Windows capture API.
+    GameCapture {
+        window_id: u32,
+        #[serde(default)]
+        backend: GameCaptureBackend,
+    },
     /// A microphone or line input routed to the studio audio mixer.
     AudioInput {
         device_id: String,
@@ -298,6 +304,16 @@ pub enum SourceKind {
         server_uuid: String,
         server_name: String,
     },
+}
+
+/// Capture API used by a Windows game capture source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameCaptureBackend {
+    /// Capture the selected window using Windows Graphics Capture.
+    #[default]
+    Wgc,
+    /// Capture the display containing the selected window using desktop duplication.
+    Dxgi,
 }
 
 const fn default_slideshow_interval() -> u64 {

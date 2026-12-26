@@ -18,6 +18,7 @@ use crate::capture::types::{
 };
 use crate::error::{Result, RustyObsError};
 use crate::platform;
+use crate::scenes::GameCaptureBackend;
 use crate::video::{CaptureMetrics, CapturedFrame, PixelFormat};
 
 /// Bounded latest-frame capture backend for macOS, Windows, and Linux.
@@ -108,6 +109,7 @@ impl XcapCaptureBackend {
         let thread_name = match config.target {
             CaptureTarget::Display { .. } => "rustyobs-display-capture",
             CaptureTarget::Window { .. } => "rustyobs-window-capture",
+            CaptureTarget::GameWindow { .. } => "rustyobs-game-capture",
         };
 
         let handle = thread::Builder::new()
@@ -131,6 +133,26 @@ impl XcapCaptureBackend {
                         &counters,
                     );
                 }
+                CaptureTarget::GameWindow { window_id, backend } => match backend {
+                    GameCaptureBackend::Wgc => {
+                        run_window_worker(
+                            window_id,
+                            config.target_fps,
+                            &init_tx,
+                            &stop_flag,
+                            &frame_tx,
+                            &frame_rx,
+                            &event_tx,
+                            &counters,
+                        );
+                    }
+                    GameCaptureBackend::Dxgi => {
+                        run_dxgi_game_window_worker(
+                            window_id, &config, &init_tx, &stop_flag, &frame_tx, &frame_rx,
+                            &event_tx, &counters,
+                        );
+                    }
+                },
             })
             .map_err(|err| {
                 RustyObsError::CaptureFailed(format!("failed to spawn capture thread: {err}"))
@@ -355,6 +377,45 @@ fn run_display_worker(
         tracing::warn!(error = %err, "error stopping video recorder");
     }
     let _ = event_tx.try_send(CapturePipelineEvent::Stopped);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dxgi_game_window_worker(
+    window_id: u32,
+    config: &CaptureConfig,
+    init_tx: &Sender<Result<()>>,
+    stop_flag: &AtomicBool,
+    frame_tx: &Sender<CapturedFrame>,
+    frame_rx: &Receiver<CapturedFrame>,
+    event_tx: &Sender<CapturePipelineEvent>,
+    counters: &SharedCounters,
+) {
+    let windows = match xcap::Window::all() {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = init_tx.send(Err(map_xcap_error(err)));
+            return;
+        }
+    };
+
+    let Some(window) = windows.into_iter().find(|w| w.id().ok() == Some(window_id)) else {
+        let _ = init_tx.send(Err(RustyObsError::DeviceUnavailable(format!(
+            "window {window_id} not found"
+        ))));
+        return;
+    };
+
+    let display_id = match window.current_monitor().and_then(|m| m.id()) {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = init_tx.send(Err(map_xcap_error(err)));
+            return;
+        }
+    };
+
+    run_display_worker(
+        display_id, config, init_tx, stop_flag, frame_tx, frame_rx, event_tx, counters,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
