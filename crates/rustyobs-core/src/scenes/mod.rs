@@ -252,6 +252,16 @@ impl Default for SceneTransition {
 pub enum SourceKind {
     #[default]
     LiveCapture,
+    /// A microphone or line input routed to the studio audio mixer.
+    AudioInput {
+        device_id: String,
+    },
+    /// System loopback audio routed to the studio audio mixer.
+    SystemAudio,
+    /// A video capture card exposed as a camera device.
+    CaptureCardDevice {
+        device_id: String,
+    },
     Webcam {
         device_id: String,
     },
@@ -268,6 +278,12 @@ pub enum SourceKind {
     ImageFile {
         path: PathBuf,
     },
+    /// Rotating sequence of images, in display order.
+    ImageSlideShow {
+        paths: Vec<PathBuf>,
+        #[serde(default = "default_slideshow_interval")]
+        interval_ms: u64,
+    },
     MediaFile {
         path: PathBuf,
     },
@@ -276,6 +292,14 @@ pub enum SourceKind {
         width: u32,
         height: u32,
     },
+    /// Syphon server reference. Rendering requires a Syphon-capable backend.
+    SyphonClient {
+        server_name: String,
+    },
+}
+
+const fn default_slideshow_interval() -> u64 {
+    5_000
 }
 
 /// A visual or audio source belonging to a [`Scene`].
@@ -334,6 +358,7 @@ impl Source {
     ) -> Self {
         let file_path = match &kind {
             SourceKind::ImageFile { path } | SourceKind::MediaFile { path } => Some(path.clone()),
+            SourceKind::ImageSlideShow { paths, .. } => paths.first().cloned(),
             _ => None,
         };
         Self {
@@ -783,6 +808,16 @@ impl SceneCollection {
         let source = self.source_mut(scene_id, source_id)?;
         match &mut source.kind {
             SourceKind::ImageFile { path: current } | SourceKind::MediaFile { path: current } => {
+                *current = path.clone();
+                source.file_path = Some(path);
+                Ok(())
+            }
+            SourceKind::ImageSlideShow { paths, .. } => {
+                let Some(current) = paths.first_mut() else {
+                    return Err(RustyObsError::InvalidConfiguration(
+                        "slideshow has no images".to_owned(),
+                    ));
+                };
                 *current = path.clone();
                 source.file_path = Some(path);
                 Ok(())

@@ -483,7 +483,8 @@ impl PreviewRenderer {
                         );
                     }
                 }
-                SourceKind::Webcam { .. } => {
+                SourceKind::AudioInput { .. } | SourceKind::SystemAudio => {}
+                SourceKind::Webcam { .. } | SourceKind::CaptureCardDevice { .. } => {
                     if let Some(frame) = webcam_frame {
                         latest_ts = latest_ts.max(frame.timestamp_ns);
                         blit_scaled_rgba(
@@ -516,6 +517,29 @@ impl PreviewRenderer {
                         );
                     }
                 }
+                SourceKind::ImageSlideShow { paths, interval_ms } => {
+                    let interval_ms = interval_ms.max(1);
+                    let elapsed_ms = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let index = if paths.is_empty() {
+                        0
+                    } else {
+                        ((elapsed_ms / interval_ms) as usize) % paths.len()
+                    };
+                    if let Some(path) = paths.get(index)
+                        && let Some(frame) = load_image_frame(path)
+                    {
+                        blit_scaled_rgba(
+                            &frame,
+                            &mut canvas,
+                            out_width,
+                            out_height,
+                            BlitOptions::from(&layer),
+                        );
+                    }
+                }
                 SourceKind::NestedScene { .. } => {
                     if let Some(frame) = nested_frames.get(&layer.source_id) {
                         latest_ts = latest_ts.max(frame.timestamp_ns);
@@ -537,7 +561,9 @@ impl PreviewRenderer {
                     color_hex,
                     layer.blend_mode,
                 ),
-                SourceKind::MediaFile { .. } | SourceKind::Browser { .. } => {}
+                SourceKind::MediaFile { .. }
+                | SourceKind::Browser { .. }
+                | SourceKind::SyphonClient { .. } => {}
             }
         }
 

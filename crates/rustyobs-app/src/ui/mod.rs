@@ -49,7 +49,6 @@ use sysinfo::{Disks, System};
 use self::panels::{action_button, control_button, dock_shell};
 
 const RENAME_PRESETS: [&str; 4] = ["Main Scene", "Screen Share", "Coding", "Presentation"];
-const OVERLAY_COLORS: [u32; 4] = [0x1d4ed8, 0x0f766e, 0x7c3aed, 0xb45309];
 const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const AUDIO_METER_POLL_INTERVAL: Duration = Duration::from_millis(33);
 const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -161,6 +160,8 @@ pub(crate) struct StudioView {
     composed_preview_image: Option<Arc<RenderImage>>,
     webcam_preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
+    slideshow_polling: bool,
+    slideshow_epoch: Instant,
     audio_polling: bool,
     stats_polling: bool,
     system_metrics: SystemMetrics,
@@ -176,6 +177,7 @@ pub(crate) struct StudioView {
     rename_cursor: usize,
     show_properties: bool,
     show_settings: bool,
+    show_add_source_menu: bool,
     show_settings_dialog: bool,
     settings_page: SettingsPage,
     show_stats: bool,
@@ -271,6 +273,8 @@ impl StudioView {
             composed_preview_image: None,
             webcam_preview_image: None,
             preview_polling: false,
+            slideshow_polling: false,
+            slideshow_epoch: Instant::now(),
             audio_polling: false,
             stats_polling: false,
             system_metrics: SystemMetrics::default(),
@@ -286,6 +290,7 @@ impl StudioView {
             rename_cursor: 0,
             show_properties: false,
             show_settings: false,
+            show_add_source_menu: false,
             show_settings_dialog: false,
             settings_page: SettingsPage::General,
             show_stats: false,
@@ -308,6 +313,89 @@ impl StudioView {
             redo_stack: Vec::new(),
             status_message,
             toast: None,
+        }
+    }
+
+    /// Reconnects enabled capture sources from the active saved scene on launch.
+    fn restore_capture_sources(&mut self, cx: &mut Context<Self>) {
+        let (needs_display, webcam_id, audio_id, system_audio, has_slideshow) = self
+            .state
+            .scenes
+            .active_scene()
+            .map(|scene| {
+                let needs_display = scene
+                    .sources
+                    .iter()
+                    .any(|source| source.enabled && matches!(source.kind, SourceKind::LiveCapture));
+                let webcam_id = scene.sources.iter().find_map(|source| {
+                    if !source.enabled {
+                        return None;
+                    }
+                    match &source.kind {
+                        SourceKind::Webcam { device_id }
+                        | SourceKind::CaptureCardDevice { device_id } => Some(device_id.clone()),
+                        _ => None,
+                    }
+                });
+                let audio_id = scene.sources.iter().find_map(|source| {
+                    if !source.enabled {
+                        return None;
+                    }
+                    if let SourceKind::AudioInput { ref device_id } = source.kind {
+                        Some(device_id.clone())
+                    } else {
+                        None
+                    }
+                });
+                let system_audio = scene
+                    .sources
+                    .iter()
+                    .any(|source| source.enabled && matches!(source.kind, SourceKind::SystemAudio));
+                let has_slideshow = scene.sources.iter().any(|source| {
+                    source.enabled && matches!(source.kind, SourceKind::ImageSlideShow { .. })
+                });
+                (
+                    needs_display,
+                    webcam_id,
+                    audio_id,
+                    system_audio,
+                    has_slideshow,
+                )
+            })
+            .unwrap_or((false, None, None, false, false));
+
+        if needs_display {
+            self.start_capture_session(cx);
+        }
+        if let Some(device_id) = webcam_id {
+            if self.webcams.iter().any(|device| device.id == device_id) {
+                self.start_webcam_if_needed(&device_id, cx);
+            } else {
+                self.status_message = format!("Saved webcam source is unavailable: {device_id}");
+            }
+        }
+        if let Some(device_id) = audio_id {
+            let result = self
+                .audio_engine
+                .start_mic(Some(&device_id), TARGET_AUDIO_SAMPLE_RATE);
+            if let Err(err) = result {
+                self.status_message = format!("Could not start saved audio input: {err}");
+            } else {
+                self.spawn_audio_meter_loop(cx);
+            }
+        }
+        if system_audio {
+            if let Err(err) = self
+                .audio_engine
+                .start_system_audio(None, TARGET_AUDIO_SAMPLE_RATE)
+            {
+                self.status_message = format!("Could not start saved desktop audio: {err}");
+            } else {
+                self.spawn_audio_meter_loop(cx);
+            }
+        }
+        if has_slideshow {
+            self.spawn_slideshow_loop(cx);
         }
     }
 
@@ -339,6 +427,38 @@ impl StudioView {
                     cx.notify();
                 }
             });
+        })
+        .detach();
+    }
+
+    fn spawn_slideshow_loop(&mut self, cx: &mut Context<Self>) {
+        if self.slideshow_polling {
+            return;
+        }
+        self.slideshow_polling = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let keep_running = this.update(cx, |view, cx| {
+                    let active = view.state.scenes.active_scene().is_some_and(|scene| {
+                        scene.sources.iter().any(|source| {
+                            source.enabled
+                                && matches!(source.kind, SourceKind::ImageSlideShow { .. })
+                        })
+                    });
+                    if !active {
+                        view.slideshow_polling = false;
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -1174,6 +1294,512 @@ impl StudioView {
         .detach();
     }
 
+    fn prompt_for_slideshow(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select slideshow images in display order".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                let name = paths
+                    .first()
+                    .and_then(|path| path.file_stem())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Image Slide Show")
+                    .to_owned();
+                view.add_overlay_source(
+                    name,
+                    SourceKind::ImageSlideShow {
+                        paths,
+                        interval_ms: 5_000,
+                    },
+                    SourceTransform::default(),
+                    cx,
+                );
+                view.spawn_slideshow_loop(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn add_overlay_source(
+        &mut self,
+        name: impl Into<String>,
+        kind: SourceKind,
+        transform: SourceTransform,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(scene_id) = self.state.scenes.active_scene_id().cloned() {
+            self.dispatch(
+                AppCommand::AddOverlaySource {
+                    scene_id,
+                    name: name.into(),
+                    kind,
+                    transform,
+                },
+                "Added source",
+                cx,
+            );
+        }
+        self.show_add_source_menu = false;
+        cx.notify();
+    }
+
+    fn add_audio_input_source(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.audio_devices.get(self.selected_mic_idx).cloned() else {
+            self.show_toast(
+                "No audio input found",
+                "Connect a microphone or audio input and refresh devices.",
+                true,
+                cx,
+            );
+            self.show_add_source_menu = false;
+            return;
+        };
+        self.add_overlay_source(
+            device.name.clone(),
+            SourceKind::AudioInput {
+                device_id: device.id.clone(),
+            },
+            SourceTransform::default(),
+            cx,
+        );
+        if let Err(err) = self
+            .audio_engine
+            .start_mic(Some(&device.id), TARGET_AUDIO_SAMPLE_RATE)
+        {
+            self.show_toast("Could not start audio input", err.to_string(), true, cx);
+        } else {
+            self.spawn_audio_meter_loop(cx);
+        }
+    }
+
+    fn add_system_audio_source(&mut self, cx: &mut Context<Self>) {
+        self.add_overlay_source(
+            "Desktop Audio",
+            SourceKind::SystemAudio,
+            SourceTransform::default(),
+            cx,
+        );
+        if let Err(err) = self
+            .audio_engine
+            .start_system_audio(None, TARGET_AUDIO_SAMPLE_RATE)
+        {
+            self.show_toast("Could not start desktop audio", err.to_string(), true, cx);
+        } else {
+            self.spawn_audio_meter_loop(cx);
+        }
+    }
+
+    fn source_menu_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on_click: impl Fn(&mut StudioView, &mut Context<StudioView>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .child(action_button(id, label, theme::BG_DOCK, on_click, cx))
+    }
+
+    fn render_add_source_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("source-add-menu")
+            .absolute()
+            .left(px(8.0))
+            .bottom(px(48.0))
+            .w(px(240.0))
+            .p(px(6.0))
+            .rounded(px(5.0))
+            .bg(rgb(theme::BG_DOCK))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("ADD SOURCE"),
+            )
+            .child(self.source_menu_button(
+                "add-display-source",
+                "🖥  Display / Window Capture",
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let name = format!("Display Capture {}", this.source_counter);
+                        this.source_counter += 1;
+                        this.dispatch(
+                            AppCommand::AddSource { scene_id, name },
+                            "Added display capture",
+                            cx,
+                        );
+                        if this.state.capture_state != CaptureState::Active {
+                            this.start_capture_session(cx);
+                        }
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-macos-screen-source",
+                "▣  macOS Screen Capture",
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let name = format!("macOS Screen Capture {}", this.source_counter);
+                        this.source_counter += 1;
+                        this.dispatch(AppCommand::AddSource { scene_id, name }, "Added screen capture", cx);
+                        if this.state.capture_state != CaptureState::Active { this.start_capture_session(cx); }
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-camera-source",
+                "📷  Video Capture Device",
+                |this, cx| {
+                    if let Some(device) = this.webcams.first().cloned() {
+                        this.add_overlay_source(
+                            device.name.clone(),
+                            SourceKind::Webcam {
+                                device_id: device.id.clone(),
+                            },
+                            SourceTransform {
+                                x: 0.70,
+                                y: 0.68,
+                                width: 0.26,
+                                height: 0.26,
+                                preserve_aspect: true,
+                                ..SourceTransform::default()
+                            },
+                            cx,
+                        );
+                        this.start_webcam_if_needed(&device.id, cx);
+                    } else {
+                        this.show_add_source_menu = false;
+                        this.show_toast(
+                            "No video capture device found",
+                            "Connect a camera and refresh devices.",
+                            true,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-capture-card-source",
+                "▣  Capture Card Device",
+                |this, cx| {
+                    if let Some(device) = this.webcams.first().cloned() {
+                        this.add_overlay_source(
+                            format!("{} (Capture Card)", device.name),
+                            SourceKind::CaptureCardDevice { device_id: device.id.clone() },
+                            SourceTransform { preserve_aspect: true, ..SourceTransform::default() },
+                            cx,
+                        );
+                        this.start_webcam_if_needed(&device.id, cx);
+                    } else {
+                        this.show_add_source_menu = false;
+                        this.show_toast("No capture card found", "Connect a capture card and refresh devices.", true, cx);
+                    }
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-audio-input-source",
+                "🎙  Audio Input Capture",
+                |this, cx| this.add_audio_input_source(cx),
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-system-audio-source",
+                "🔊  macOS Audio Capture",
+                |this, cx| this.add_system_audio_source(cx),
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-browser-source",
+                "◎  Browser",
+                |this, cx| {
+                    this.add_overlay_source(
+                        "Browser Source",
+                        SourceKind::Browser {
+                            url: "https://example.com".to_owned(),
+                            width: 1280,
+                            height: 720,
+                        },
+                        SourceTransform::default(),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-color-source",
+                "▣  Colour",
+                |this, cx| {
+                    this.add_overlay_source(
+                        "Color Source",
+                        SourceKind::ColorOverlay {
+                            color_hex: 0x223047,
+                        },
+                        SourceTransform::default(),
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-text-source",
+                "T  Text (FreeType 2)",
+                |this, cx| {
+                    this.add_overlay_source(
+                        "Text",
+                        SourceKind::Text {
+                            text: "Text".to_owned(),
+                            color_hex: 0x1e293b,
+                        },
+                        SourceTransform {
+                            x: 0.1,
+                            y: 0.1,
+                            width: 0.4,
+                            height: 0.15,
+                            ..SourceTransform::default()
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-image-source",
+                "▧  Image",
+                |this, cx| {
+                    this.show_add_source_menu = false;
+                    this.prompt_for_file_source(true, cx);
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-image-slideshow-source",
+                "▧  Image Slide Show",
+                |this, cx| {
+                    this.show_add_source_menu = false;
+                    this.prompt_for_slideshow(cx);
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-media-source",
+                "▶  Media Source",
+                |this, cx| {
+                    this.show_add_source_menu = false;
+                    this.prompt_for_file_source(false, cx);
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-nested-scene-source",
+                "▱  Scene",
+                |this, cx| {
+                    let Some(parent_id) = this.state.scenes.active_scene_id().cloned() else {
+                        return;
+                    };
+                    if let Some((id, name)) = this
+                        .state
+                        .scenes
+                        .scenes()
+                        .iter()
+                        .find(|scene| scene.id != parent_id)
+                        .map(|scene| (scene.id.clone(), scene.name.clone()))
+                    {
+                        this.add_overlay_source(
+                            format!("{name} (Scene)"),
+                            SourceKind::NestedScene { scene_id: id },
+                            SourceTransform::default(),
+                            cx,
+                        );
+                    } else {
+                        this.show_add_source_menu = false;
+                        this.show_toast(
+                            "Create another scene first",
+                            "A scene source must reference another scene.",
+                            false,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "add-syphon-source",
+                "◉  Syphon Client",
+                |this, cx| {
+                    this.add_overlay_source(
+                        "Syphon Client (unavailable)",
+                        SourceKind::SyphonClient { server_name: "Default Server".to_owned() },
+                        SourceTransform::default(),
+                        cx,
+                    );
+                    this.show_toast("Syphon receiver unavailable", "This build has no Syphon client backend; the source was added as a placeholder.", false, cx);
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .text_size(px(10.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("SELECTED SOURCE"),
+            )
+            .child(self.source_menu_button(
+                "source-menu-group",
+                "Group selected",
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let source_ids = this.selected_source_ids.iter().cloned().collect();
+                        this.dispatch(
+                            AppCommand::GroupSources {
+                                scene_id,
+                                source_ids,
+                            },
+                            "Grouped selected sources",
+                            cx,
+                        );
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-ungroup",
+                "Ungroup selected",
+                |this, cx| {
+                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
+                        let source_ids = this.selected_source_ids.iter().cloned().collect();
+                        this.dispatch(
+                            AppCommand::UngroupSources {
+                                scene_id,
+                                source_ids,
+                            },
+                            "Ungrouped selected sources",
+                            cx,
+                        );
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-rename",
+                "Rename selected",
+                |this, cx| {
+                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
+                        let name = RENAME_PRESETS[this.rename_cursor % RENAME_PRESETS.len()];
+                        this.rename_cursor += 1;
+                        this.dispatch(
+                            AppCommand::RenameSource {
+                                scene_id,
+                                source_id,
+                                name: name.to_owned(),
+                            },
+                            "Renamed source",
+                            cx,
+                        );
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-move-top",
+                "Move selected to top",
+                |this, cx| {
+                    if let Some((scene_id, source_id, idx, _)) = this.selected_source_index()
+                        && idx > 0
+                    {
+                        this.dispatch(
+                            AppCommand::ReorderSource {
+                                scene_id,
+                                source_id,
+                                new_index: 0,
+                            },
+                            "Moved source to top",
+                            cx,
+                        );
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-move-bottom",
+                "Move selected to bottom",
+                |this, cx| {
+                    if let Some((scene_id, source_id, idx, len)) = this.selected_source_index()
+                        && idx + 1 < len
+                    {
+                        this.dispatch(
+                            AppCommand::ReorderSource {
+                                scene_id,
+                                source_id,
+                                new_index: len - 1,
+                            },
+                            "Moved source to bottom",
+                            cx,
+                        );
+                    }
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-reset-transform",
+                "Reset source transform",
+                |this, cx| {
+                    this.apply_transform_op(TransformOp::Reset, cx);
+                    this.show_add_source_menu = false;
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-find-missing",
+                "Find missing media…",
+                |this, cx| {
+                    this.show_add_source_menu = false;
+                    this.find_missing_source_files(cx);
+                },
+                cx,
+            ))
+            .child(self.source_menu_button(
+                "source-menu-close",
+                "Close",
+                |this, cx| {
+                    this.show_add_source_menu = false;
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
     fn find_missing_source_files(&mut self, cx: &mut Context<Self>) {
         let missing = self.state.scenes.missing_source_files();
         if missing.is_empty() {
@@ -1833,16 +2459,24 @@ impl StudioView {
                         );
                         let toggle_scene_id = scene_id.clone();
                         let toggle_source_id = source.id.clone();
+                        let lock_scene_id = scene_id.clone();
+                        let lock_source_id = source.id.clone();
                         let next_enabled = !source.enabled;
+                        let source_locked = source.locked;
                         let icon = match source.kind {
                             SourceKind::LiveCapture => "🖥",
+                            SourceKind::AudioInput { .. } => "🎙",
+                            SourceKind::SystemAudio => "🔊",
                             SourceKind::Webcam { .. } => "📷",
+                            SourceKind::CaptureCardDevice { .. } => "▣",
                             SourceKind::ColorOverlay { .. } => "▣",
                             SourceKind::NestedScene { .. } => "▱",
                             SourceKind::Text { .. } => "T",
                             SourceKind::ImageFile { .. } => "▧",
                             SourceKind::MediaFile { .. } => "▶",
                             SourceKind::Browser { .. } => "◎",
+                            SourceKind::ImageSlideShow { .. } => "▧",
+                            SourceKind::SyphonClient { .. } => "◉",
                         };
                         let display_name = if source.group_id.is_some() {
                             format!("▰ {}", source.name)
@@ -1924,6 +2558,31 @@ impl StudioView {
                                 },
                                 cx,
                             ))
+                            .child(action_button(
+                                ("source-lock-row", idx),
+                                if source_locked { "🔒" } else { "🔓" },
+                                if is_selected {
+                                    theme::OBS_BLUE_SELECTED
+                                } else {
+                                    theme::BG_INSET
+                                },
+                                move |this, cx| {
+                                    this.dispatch(
+                                        AppCommand::SetSourceLocked {
+                                            scene_id: lock_scene_id.clone(),
+                                            source_id: lock_source_id.clone(),
+                                            locked: !source_locked,
+                                        },
+                                        if source_locked {
+                                            "Unlocked source"
+                                        } else {
+                                            "Locked source"
+                                        },
+                                        cx,
+                                    );
+                                },
+                                cx,
+                            ))
                     }),
                 )
             }
@@ -1941,7 +2600,7 @@ impl StudioView {
         let footer_toolbar = div()
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .px(px(6.0))
             .py(px(4.0))
             .bg(rgb(theme::BG_DOCK_HEADER))
@@ -1949,193 +2608,11 @@ impl StudioView {
             .border_color(rgb(theme::BORDER_SUBTLE))
             .child(action_button(
                 "source-add",
-                "+",
-                theme::BG_DOCK_HEADER,
+                "+ Add",
+                theme::OBS_BLUE_SELECTED,
                 |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let name = format!("Display Capture {}", this.source_counter);
-                        this.source_counter += 1;
-                        this.dispatch(
-                            AppCommand::AddSource { scene_id, name },
-                            "Added capture source",
-                            cx,
-                        );
-                        if this.state.capture_state != CaptureState::Active {
-                            this.start_capture_session(cx);
-                        }
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-add-cam",
-                "📷",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let cam = this.webcams.first();
-                        let name = cam
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| "Webcam".to_owned());
-                        let device_id = cam.map(|c| c.id.clone()).unwrap_or_else(|| "0".to_owned());
-                        this.dispatch(
-                            AppCommand::AddOverlaySource {
-                                scene_id,
-                                name,
-                                kind: SourceKind::Webcam {
-                                    device_id: device_id.clone(),
-                                },
-                                transform: SourceTransform {
-                                    x: 0.70,
-                                    y: 0.68,
-                                    width: 0.26,
-                                    height: 0.26,
-                                    preserve_aspect: true,
-                                    crop: SourceCrop::default(),
-                                    ..SourceTransform::default()
-                                },
-                            },
-                            "Added webcam source",
-                            cx,
-                        );
-                        this.start_webcam_if_needed(&device_id, cx);
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-add-scene",
-                "▱",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    let Some(parent_id) = this.state.scenes.active_scene_id().cloned() else {
-                        return;
-                    };
-                    let Some(nested) = this
-                        .state
-                        .scenes
-                        .scenes()
-                        .iter()
-                        .find(|scene| scene.id != parent_id)
-                        .map(|scene| (scene.id.clone(), scene.name.clone()))
-                    else {
-                        this.show_toast(
-                            "Create another scene first",
-                            "A nested scene must reference a different scene.",
-                            false,
-                            cx,
-                        );
-                        return;
-                    };
-                    this.dispatch(
-                        AppCommand::AddOverlaySource {
-                            scene_id: parent_id,
-                            name: format!("{} (Nested)", nested.1),
-                            kind: SourceKind::NestedScene { scene_id: nested.0 },
-                            transform: SourceTransform::default(),
-                        },
-                        "Added nested scene source",
-                        cx,
-                    );
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-add-text",
-                "T",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        this.dispatch(
-                            AppCommand::AddOverlaySource {
-                                scene_id,
-                                name: "Text".to_owned(),
-                                kind: SourceKind::Text {
-                                    text: "Text".to_owned(),
-                                    color_hex: 0x1e293b,
-                                },
-                                transform: SourceTransform {
-                                    x: 0.1,
-                                    y: 0.1,
-                                    width: 0.4,
-                                    height: 0.15,
-                                    ..SourceTransform::default()
-                                },
-                            },
-                            "Added text source",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-add-image",
-                "Image",
-                theme::BG_DOCK_HEADER,
-                |this, cx| this.prompt_for_file_source(true, cx),
-                cx,
-            ))
-            .child(action_button(
-                "source-add-media",
-                "Media",
-                theme::BG_DOCK_HEADER,
-                |this, cx| this.prompt_for_file_source(false, cx),
-                cx,
-            ))
-            .child(action_button(
-                "source-add-browser",
-                "Browser",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        this.dispatch(
-                            AppCommand::AddOverlaySource {
-                                scene_id,
-                                name: "Browser Source".to_owned(),
-                                kind: SourceKind::Browser {
-                                    url: "https://example.com".to_owned(),
-                                    width: 1280,
-                                    height: 720,
-                                },
-                                transform: SourceTransform::default(),
-                            },
-                            "Added browser source placeholder",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-add-overlay",
-                "▣",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let seq = this.source_counter;
-                        this.source_counter += 1;
-                        let color_hex = OVERLAY_COLORS[(seq as usize) % OVERLAY_COLORS.len()];
-                        let offset = 0.05 * ((seq % 5) as f32);
-                        this.dispatch(
-                            AppCommand::AddOverlaySource {
-                                scene_id,
-                                name: format!("Overlay {seq}"),
-                                kind: SourceKind::ColorOverlay { color_hex },
-                                transform: SourceTransform {
-                                    x: 0.60 - offset,
-                                    y: 0.65 - offset,
-                                    width: 0.35,
-                                    height: 0.25,
-                                    preserve_aspect: false,
-                                    crop: SourceCrop::default(),
-                                    ..SourceTransform::default()
-                                },
-                            },
-                            "Added overlay layer",
-                            cx,
-                        );
-                    }
+                    this.show_add_source_menu = !this.show_add_source_menu;
+                    cx.notify();
                 },
                 cx,
             ))
@@ -2145,8 +2622,8 @@ impl StudioView {
                 theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
-                        for source_id in source_ids {
+                        let ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
+                        for source_id in ids {
                             this.dispatch(
                                 AppCommand::RemoveSource {
                                     scene_id: scene_id.clone(),
@@ -2179,72 +2656,6 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
-                "source-find-missing",
-                "Find Missing",
-                theme::BG_DOCK_HEADER,
-                |this, cx| this.find_missing_source_files(cx),
-                cx,
-            ))
-            .child(action_button(
-                "source-group",
-                "Group",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
-                        this.dispatch(
-                            AppCommand::GroupSources {
-                                scene_id,
-                                source_ids,
-                            },
-                            "Grouped selected sources",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-ungroup",
-                "Ungroup",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let source_ids: Vec<_> = this.selected_source_ids.iter().cloned().collect();
-                        this.dispatch(
-                            AppCommand::UngroupSources {
-                                scene_id,
-                                source_ids,
-                            },
-                            "Ungrouped selected sources",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-rename",
-                "✎",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some((scene_id, source_id, _, _)) = this.selected_source_index() {
-                        let name = RENAME_PRESETS[this.rename_cursor % RENAME_PRESETS.len()];
-                        this.rename_cursor += 1;
-                        this.dispatch(
-                            AppCommand::RenameSource {
-                                scene_id,
-                                source_id,
-                                name: name.to_owned(),
-                            },
-                            "Renamed source",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
                 "source-lock",
                 if selected_locked { "🔓" } else { "🔒" },
                 theme::BG_DOCK_HEADER,
@@ -2269,18 +2680,8 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
-                "source-props",
-                "⚙",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    this.show_properties = !this.show_properties;
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(action_button(
                 "source-up",
-                "∧",
+                "↑",
                 theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((scene_id, source_id, idx, _)) = this.selected_source_index()
@@ -2301,7 +2702,7 @@ impl StudioView {
             ))
             .child(action_button(
                 "source-down",
-                "∨",
+                "↓",
                 theme::BG_DOCK_HEADER,
                 |this, cx| {
                     if let Some((scene_id, source_id, idx, len)) = this.selected_source_index()
@@ -2321,44 +2722,12 @@ impl StudioView {
                 cx,
             ))
             .child(action_button(
-                "source-top",
-                "⤒",
+                "source-props",
+                "⚙",
                 theme::BG_DOCK_HEADER,
                 |this, cx| {
-                    if let Some((scene_id, source_id, idx, _)) = this.selected_source_index()
-                        && idx > 0
-                    {
-                        this.dispatch(
-                            AppCommand::ReorderSource {
-                                scene_id,
-                                source_id,
-                                new_index: 0,
-                            },
-                            "Moved source to top",
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            ))
-            .child(action_button(
-                "source-bottom",
-                "⤓",
-                theme::BG_DOCK_HEADER,
-                |this, cx| {
-                    if let Some((scene_id, source_id, idx, len)) = this.selected_source_index()
-                        && idx + 1 < len
-                    {
-                        this.dispatch(
-                            AppCommand::ReorderSource {
-                                scene_id,
-                                source_id,
-                                new_index: len - 1,
-                            },
-                            "Moved source to bottom",
-                            cx,
-                        );
-                    }
+                    this.show_properties = !this.show_properties;
+                    cx.notify();
                 },
                 cx,
             ));
@@ -2430,7 +2799,15 @@ impl StudioView {
                     progress,
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|layer| {
+                !matches!(
+                    layer.kind,
+                    SourceKind::AudioInput { .. } | SourceKind::SystemAudio
+                )
+            })
+            .collect::<Vec<_>>();
 
         let composite_required = !transition_has_overlay
             && active_scene.is_some_and(|scene| {
@@ -2438,7 +2815,9 @@ impl StudioView {
                     || scene.sources.iter().any(|source| {
                         matches!(
                             source.kind,
-                            SourceKind::NestedScene { .. } | SourceKind::ImageFile { .. }
+                            SourceKind::NestedScene { .. }
+                                | SourceKind::ImageFile { .. }
+                                | SourceKind::ImageSlideShow { .. }
                         ) || source.transform.flip_horizontal
                             || source.transform.flip_vertical
                             || source.blend_mode != BlendMode::Normal
@@ -2450,7 +2829,11 @@ impl StudioView {
                     scene.filters.iter().any(|filter| filter.enabled)
                         || scene.sources.iter().any(|source| {
                             matches!(source.kind, SourceKind::NestedScene { .. })
-                                || matches!(source.kind, SourceKind::ImageFile { .. })
+                                || matches!(
+                                    source.kind,
+                                    SourceKind::ImageFile { .. }
+                                        | SourceKind::ImageSlideShow { .. }
+                                )
                                 || source.transform.flip_horizontal
                                 || source.transform.flip_vertical
                                 || source.blend_mode != BlendMode::Normal
@@ -2651,6 +3034,7 @@ impl StudioView {
                 }
 
                 match layer.kind {
+                    SourceKind::AudioInput { .. } | SourceKind::SystemAudio => {}
                     SourceKind::LiveCapture => {
                         if let Some(ref preview) = self.preview_image {
                             let fit = if layer.preserve_aspect {
@@ -2671,7 +3055,8 @@ impl StudioView {
                                 .child(format!("{} (Preview Idle)", layer.name));
                         }
                     }
-                    SourceKind::Webcam { device_id } => {
+                    SourceKind::Webcam { device_id }
+                    | SourceKind::CaptureCardDevice { device_id } => {
                         if let Some(ref cam_preview) = self.webcam_preview_image {
                             let fit = if layer.preserve_aspect {
                                 ObjectFit::Contain
@@ -2737,6 +3122,32 @@ impl StudioView {
                                 .child(format!("Missing image: {}", path.display()));
                         }
                     }
+                    SourceKind::ImageSlideShow { paths, interval_ms } => {
+                        if !paths.is_empty() {
+                            let interval = interval_ms.max(1);
+                            let slide = ((self.slideshow_epoch.elapsed().as_millis() as u64
+                                / interval) as usize)
+                                % paths.len();
+                            if let Some(path) = paths.get(slide) {
+                                if let Some(render_image) = load_render_image(path) {
+                                    layer_box = layer_box.child(
+                                        img(render_image)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    );
+                                } else {
+                                    layer_box = layer_box
+                                        .flex()
+                                        .justify_center()
+                                        .items_center()
+                                        .bg(rgb(theme::BG_DOCK))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child(format!("Missing slide: {}", path.display()));
+                                }
+                            }
+                        }
+                    }
                     SourceKind::MediaFile { path } => {
                         layer_box = layer_box
                             .flex()
@@ -2756,6 +3167,16 @@ impl StudioView {
                             .text_size(px(12.0))
                             .text_color(rgb(theme::TEXT_SECONDARY))
                             .child(format!("Browser: {url}"));
+                    }
+                    SourceKind::SyphonClient { server_name } => {
+                        layer_box = layer_box
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .bg(rgb(theme::BG_DOCK))
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("Syphon unavailable: {server_name}"));
                     }
                 }
 
@@ -4832,11 +5253,16 @@ impl gpui::Render for StudioView {
             right_col = right_col.child(self.render_targets_drawer(cx));
         }
 
-        let bottom_docks = self.bottom_dock_order.map(|dock| match dock {
-            BottomDock::Audio => self.render_audio_mixer_dock(cx).into_any_element(),
-            BottomDock::Transitions => self.render_transitions_dock(cx).into_any_element(),
-            BottomDock::Controls => self.render_controls_dock(cx).into_any_element(),
-        });
+        let bottom_docks = self
+            .bottom_dock_order
+            .iter()
+            .filter(|dock| **dock != BottomDock::Controls)
+            .map(|dock| match dock {
+                BottomDock::Audio => self.render_audio_mixer_dock(cx).into_any_element(),
+                BottomDock::Transitions => self.render_transitions_dock(cx).into_any_element(),
+                BottomDock::Controls => unreachable!(),
+            })
+            .collect::<Vec<_>>();
 
         let right_col = right_col.child(
             div()
@@ -4894,7 +5320,8 @@ impl gpui::Render for StudioView {
                     .w_full()
                     .min_h(px(0.0))
                     .child(left_sidebar)
-                    .child(right_col),
+                    .child(right_col)
+                    .child(self.render_controls_dock(cx)),
             )
             .child(self.render_status_bar());
 
@@ -5025,6 +5452,10 @@ impl gpui::Render for StudioView {
             );
         }
 
+        if self.show_add_source_menu {
+            root = root.child(self.render_add_source_menu(cx));
+        }
+
         if self.show_settings_dialog {
             let resolution = format!(
                 "{} × {}",
@@ -5050,11 +5481,46 @@ impl gpui::Render for StudioView {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .child(div().flex().items_center().justify_between().h(px(38.0)).px(px(14.0)).bg(rgb(theme::BG_DOCK_HEADER)).border_b_1().border_color(rgb(theme::BORDER_SUBTLE))
-                                .child(div().flex().items_center().gap(px(9.0))
-                                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(5.0)).bg(rgb(theme::OBS_BLUE)))
-                                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Settings")))
-                                .child(action_button("settings-window-close", "✕", theme::BG_DOCK_HEADER, |this, cx| { this.show_settings_dialog = false; cx.notify(); }, cx)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .h(px(38.0))
+                                    .px(px(14.0))
+                                    .bg(rgb(theme::BG_DOCK_HEADER))
+                                    .border_b_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(9.0))
+                                            .child(
+                                                div()
+                                                    .w(px(9.0))
+                                                    .h(px(9.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(rgb(theme::OBS_BLUE)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child("Settings"),
+                                            ),
+                                    )
+                                    .child(action_button(
+                                        "settings-window-close",
+                                        "✕",
+                                        theme::BG_DOCK_HEADER,
+                                        |this, cx| {
+                                            this.show_settings_dialog = false;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -5370,10 +5836,42 @@ impl gpui::Render for StudioView {
                                         .child("Replay duration cycles from 15 to 60 seconds."),
                                 )
                             })
-                            .child(div().flex_1().min_h(px(190.0)).px(px(18.0)).py(px(14.0)).flex().flex_col().gap(px(14.0)))
-                            .child(div().flex().items_center().justify_between().px(px(14.0)).py(px(10.0)).border_t_1().border_color(rgb(theme::BORDER_SUBTLE))
-                                .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_MUTED)).child("Changes are saved as you make them."))
-                                .child(action_button("settings-close", "Close", theme::OBS_BLUE_SELECTED, |this, cx| { this.show_settings_dialog = false; cx.notify(); }, cx))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(190.0))
+                                    .px(px(18.0))
+                                    .py(px(14.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .border_t_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("Changes are saved as you make them."),
+                                    )
+                                    .child(action_button(
+                                        "settings-close",
+                                        "Close",
+                                        theme::OBS_BLUE_SELECTED,
+                                        |this, cx| {
+                                            this.show_settings_dialog = false;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            ),
                     ),
             );
         }
@@ -5398,7 +5896,13 @@ pub(crate) fn open_main_window(cx: &mut App, state: AppState) {
             }),
             ..Default::default()
         },
-        move |_, cx| cx.new(|_| StudioView::new(state)),
+        move |_, cx| {
+            cx.new(|cx| {
+                let mut view = StudioView::new(state);
+                view.restore_capture_sources(cx);
+                view
+            })
+        },
     );
 
     cx.spawn(async move |cx| {
