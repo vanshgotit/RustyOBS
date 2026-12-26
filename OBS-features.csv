@@ -1,7 +1,7 @@
 ﻿Area,Feature,Platform,rustyOBS,,,Status,Count
-Scenes,"Create, rename, delete scenes",All,Done,,,Done,53
+Scenes,"Create, rename, delete scenes",All,Done,,,Done,55
 Scenes,Reorder scenes,All,Done,,,Partial,39
-Scenes,Switch active scene,All,Done,,,To do,143
+Scenes,Switch active scene,All,Done,,,To do,141
 Scenes,Duplicate scene,All,Done,,,,
 Scenes,List mode and grid mode,All,Done,,,,
 Scenes,Scene filters,All,Done,,,,
@@ -123,7 +123,7 @@ Audio filters,"Gain, invert polarity, video delay sync",All,Done,,,,
 Audio filters,"Noise suppression (Speex, RNNoise)",All,To do,,,,
 Audio filters,Noise gate and expander,All,Done,,,,
 Audio filters,"Compressor with sidechain ducking, upward compressor",All,Partial,,,,
-Audio filters,Limiter and 3-band equalizer,All,Partial,,,,
+Audio filters,Limiter and 3-band equalizer,All,Done,,,,
 Audio filters,VST 2 and VST 3 plug-ins,All,To do,,,,
 Audio filters,NVIDIA noise and room echo removal,Win,To do,,,,
 Video filters,"Crop/Pad, Scaling/Aspect Ratio, Scroll",All,To do,,,,
@@ -136,7 +136,7 @@ Video filters,Render Delay and Video Delay,All,To do,,,,
 Video filters,HDR tone mapping and SDR on HDR,All,To do,,,,
 Video filters,NVIDIA background removal and blur,Win,To do,,,,
 Recording,Start and stop recording,All,Done,,,,
-Recording,Pause and resume,All,To do,,,,
+Recording,Pause and resume,All,Done,,,,
 Recording,MKV,All,Done,,,,
 Recording,MP4 (fragmented),All,Done,,,,
 Recording,"Hybrid MP4 and MOV, fragmented MOV",All,To do,,,,
@@ -154,7 +154,7 @@ Recording,Custom FFmpeg output to file or URL,All,To do,,,,
 Recording,Rescale output and custom muxer settings,All,To do,,,,
 Replay buffer,"Start, stop, save replay",All,Done,,,,
 Replay buffer,"Max time, max memory, filename prefix and suffix",All,To do,,,,
-Screenshots,"Program, preview, scene and source screenshots",All,To do,,,,
+Screenshots,"Program, preview, scene and source screenshots",All,Partial,,,,
 Virtual camera,"Start, stop, choose program, preview, scene or source",All,Partial,,,,
 Encoders,x264 software H.264,All,Done,,,,
 Encoders,"Rate control: CBR, VBR, CRF, CQP, lossless",All,To do,,,,

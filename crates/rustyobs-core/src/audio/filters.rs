@@ -33,6 +33,12 @@ pub struct AudioFilterConfig {
     /// Enables the three-band equalizer independently of dynamics processing.
     #[serde(default)]
     pub eq_enabled: bool,
+    /// Brickwall limiter ceiling in decibels (`-30.0..=0.0`; `0.0` disables limiting).
+    #[serde(default)]
+    pub limiter_ceiling_db: f32,
+    /// Sidechain ducking attenuation in decibels (`0.0..=24.0`).
+    #[serde(default)]
+    pub sidechain_duck_db: f32,
 }
 
 const fn default_ratio_one() -> f32 {
@@ -53,6 +59,8 @@ impl Default for AudioFilterConfig {
             eq_mid_db: 0.0,
             eq_high_db: 0.0,
             eq_enabled: false,
+            limiter_ceiling_db: 0.0,
+            sidechain_duck_db: 0.0,
         }
     }
 }
@@ -112,8 +120,13 @@ impl AudioFilterProcessor {
 }
 
 impl AudioFilterConfig {
-    /// Applies noise gate, expander, polarity inversion, gain, and soft-knee compression in-place.
+    /// Applies noise gate, expander, polarity inversion, gain, compressor, sidechain ducking, and limiter in-place.
     pub fn process_in_place(&self, samples: &mut [f32]) {
+        self.process_with_sidechain(samples, 0.0);
+    }
+
+    /// Processes samples with an optional external `sidechain_peak` (`0.0..=1.0`) for ducking.
+    pub fn process_with_sidechain(&self, samples: &mut [f32], sidechain_peak: f32) {
         if !self.enabled || samples.is_empty() {
             return;
         }
@@ -124,6 +137,16 @@ impl AudioFilterConfig {
         let expander = self.expander_ratio.clamp(1.0, 8.0);
         let comp_threshold = 0.7_f32;
         let expand_threshold = (gate * 2.5).clamp(gate, 0.5);
+        let duck_gain = if sidechain_peak > 0.05 && self.sidechain_duck_db > 0.1 {
+            10.0_f32.powf(-self.sidechain_duck_db.clamp(0.0, 24.0) / 20.0)
+        } else {
+            1.0
+        };
+        let limiter_ceiling = if self.limiter_ceiling_db < -0.05 {
+            10.0_f32.powf(self.limiter_ceiling_db.clamp(-30.0, 0.0) / 20.0)
+        } else {
+            1.0
+        };
 
         for sample in samples {
             let mut s = *sample;
@@ -139,14 +162,14 @@ impl AudioFilterConfig {
                 let atten = (abs_in / expand_threshold).powf(expander - 1.0);
                 s *= atten;
             }
-            s *= gain;
+            s *= gain * duck_gain;
             let abs_s = s.abs();
             if ratio > 1.01 && abs_s > comp_threshold {
                 let excess = abs_s - comp_threshold;
                 let compressed = comp_threshold + excess / ratio;
                 s = s.signum() * compressed;
             }
-            *sample = s.clamp(-1.0, 1.0);
+            *sample = s.clamp(-limiter_ceiling, limiter_ceiling);
         }
     }
 }

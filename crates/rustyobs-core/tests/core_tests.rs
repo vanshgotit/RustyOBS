@@ -1467,3 +1467,45 @@ fn game_capture_persistence_and_per_device_capture_card_frames() {
     assert_eq!(&out.bytes[left_idx..left_idx + 4], &[10, 200, 30, 255]);
     assert_eq!(&out.bytes[right_idx..right_idx + 4], &[220, 40, 80, 255]);
 }
+
+#[test]
+fn recording_pause_resume_and_audio_limiter_sidechain() {
+    use rustyobs_core::{AudioFilterConfig, RecordingState};
+
+    let mut state = AppState::default();
+    assert!(matches!(
+        state.apply(AppCommand::PauseRecording),
+        Err(RustyObsError::InvalidStateTransition(_))
+    ));
+
+    state.apply(AppCommand::StartRecording).unwrap();
+    assert_eq!(state.recording_state, RecordingState::Recording);
+
+    state.apply(AppCommand::PauseRecording).unwrap();
+    assert_eq!(state.recording_state, RecordingState::Paused);
+
+    state.apply(AppCommand::ResumeRecording).unwrap();
+    assert_eq!(state.recording_state, RecordingState::Recording);
+
+    state.apply(AppCommand::PauseRecording).unwrap();
+    state.apply(AppCommand::StopRecording).unwrap();
+    assert_eq!(state.recording_state, RecordingState::Stopped);
+
+    // Brickwall limiter + sidechain ducking
+    let filter = AudioFilterConfig {
+        enabled: true,
+        limiter_ceiling_db: -6.0,
+        sidechain_duck_db: 12.0,
+        ..AudioFilterConfig::default()
+    };
+    let mut loud = [0.9_f32, -0.9_f32];
+    filter.process_with_sidechain(&mut loud, 0.0);
+    let expected_limit = 10.0_f32.powf(-6.0 / 20.0);
+    assert!(loud[0] <= expected_limit + 0.001);
+    assert!(loud[1] >= -expected_limit - 0.001);
+
+    let mut ducked = [0.5_f32, -0.5_f32];
+    filter.process_with_sidechain(&mut ducked, 0.4);
+    assert!(ducked[0] < 0.2);
+    assert!(ducked[1] > -0.2);
+}

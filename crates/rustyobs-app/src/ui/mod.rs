@@ -147,6 +147,8 @@ pub(crate) struct StudioView {
     recorder: Option<FfmpegRecorder>,
     recording_dimensions: (u32, u32),
     recording_started_at: Option<Instant>,
+    recording_paused_at: Option<Instant>,
+    recording_paused_accumulated: Duration,
     streamer: Option<FfmpegStreamer>,
     stream_config: StreamConfig,
     replay_buffer: ReplayBuffer,
@@ -268,6 +270,8 @@ impl StudioView {
             recorder: None,
             recording_dimensions: (1920, 1080),
             recording_started_at: None,
+            recording_paused_at: None,
+            recording_paused_accumulated: Duration::ZERO,
             streamer: None,
             stream_config,
             replay_buffer: ReplayBuffer::new(replay_seconds),
@@ -2436,8 +2440,13 @@ impl StudioView {
     }
 
     fn toggle_recording(&mut self, cx: &mut Context<Self>) {
-        if self.state.recording_state == RecordingState::Recording {
+        if matches!(
+            self.state.recording_state,
+            RecordingState::Recording | RecordingState::Paused
+        ) {
             self.recording_started_at = None;
+            self.recording_paused_at = None;
+            self.recording_paused_accumulated = Duration::ZERO;
             let mut stop_label = "Recording stopped".to_owned();
             if let Some(recorder) = self.recorder.take() {
                 match recorder.stop() {
@@ -2514,6 +2523,8 @@ impl StudioView {
                 let hw = recorder.is_hardware_accelerated();
                 self.recorder = Some(recorder);
                 self.recording_started_at = Some(Instant::now());
+                self.recording_paused_at = None;
+                self.recording_paused_accumulated = Duration::ZERO;
                 self.dispatch(
                     AppCommand::StartRecording,
                     &format!("Recording ({codec}, hw={hw})"),
@@ -2524,6 +2535,94 @@ impl StudioView {
                 tracing::error!(error = %err, "failed to start recording");
                 self.status_message = err.to_string();
                 cx.notify();
+            }
+        }
+    }
+
+    fn toggle_recording_pause(&mut self, cx: &mut Context<Self>) {
+        match self.state.recording_state {
+            RecordingState::Recording => {
+                if let Some(ref recorder) = self.recorder {
+                    recorder.pause();
+                }
+                self.recording_paused_at = Some(Instant::now());
+                self.dispatch(AppCommand::PauseRecording, "Recording paused", cx);
+            }
+            RecordingState::Paused => {
+                if let Some(ref recorder) = self.recorder {
+                    recorder.resume();
+                }
+                if let Some(paused_at) = self.recording_paused_at.take() {
+                    self.recording_paused_accumulated += paused_at.elapsed();
+                }
+                self.dispatch(AppCommand::ResumeRecording, "Recording resumed", cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn save_screenshot(&mut self, cx: &mut Context<Self>) {
+        let (out_w, out_h) = self.recording_dimensions;
+        let frame = self
+            .state
+            .scenes
+            .active_scene_id()
+            .cloned()
+            .and_then(|scene_id| {
+                PreviewRenderer::compose_collection_output_frame_with_sources(
+                    &self.state.scenes,
+                    &scene_id,
+                    out_w,
+                    out_h,
+                    self.latest_screen_frame.as_ref(),
+                    self.latest_webcam_frame.as_ref(),
+                    &self.latest_webcam_frames,
+                    &self.latest_syphon_frames,
+                )
+            })
+            .or_else(|| self.latest_screen_frame.clone())
+            .or_else(|| self.latest_webcam_frame.clone());
+
+        let Some(frame) = frame else {
+            self.show_toast(
+                "Screenshot unavailable",
+                "Start a capture or add a visible source first.",
+                true,
+                cx,
+            );
+            return;
+        };
+
+        let dir = &self.state.config.recording_dir;
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            self.show_toast("Screenshot failed", err.to_string(), true, cx);
+            return;
+        }
+
+        let epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("rustyobs_screenshot_{epoch_ms}.png"));
+
+        match image::RgbaImage::from_raw(frame.width, frame.height, frame.bytes.clone()) {
+            Some(img_buf) => match img_buf.save(&path) {
+                Ok(()) => {
+                    let saved = path.display().to_string();
+                    self.status_message = format!("Screenshot saved: {saved}");
+                    self.show_toast("Screenshot saved", saved, false, cx);
+                }
+                Err(err) => {
+                    self.show_toast("Screenshot failed", err.to_string(), true, cx);
+                }
+            },
+            None => {
+                self.show_toast(
+                    "Screenshot failed",
+                    "Invalid frame dimensions for PNG export.",
+                    true,
+                    cx,
+                );
             }
         }
     }
@@ -3782,6 +3881,13 @@ impl StudioView {
                             this.filters_menu_open = false;
                             cx.notify();
                         },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-screenshot",
+                        "📷 Screenshot",
+                        theme::BG_BUTTON,
+                        |this, cx| this.save_screenshot(cx),
                         cx,
                     ))
                     .child(action_button(
@@ -5206,7 +5312,11 @@ impl StudioView {
 
     /// Bottom dock 3: Controls (OBS style 5 stacked rows matching ss/)
     fn render_controls_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_recording = self.state.recording_state == RecordingState::Recording;
+        let is_recording = matches!(
+            self.state.recording_state,
+            RecordingState::Recording | RecordingState::Paused
+        );
+        let is_paused = self.state.recording_state == RecordingState::Paused;
         let is_streaming = self.state.streaming_state == StreamingState::Live;
         let vcam_active = self.vcam_sink.state() == VirtualCameraState::Active;
 
@@ -5235,18 +5345,37 @@ impl StudioView {
                     |this, cx| this.toggle_streaming(cx),
                     cx,
                 ))
-                .child(control_button(
-                    "ctrl-record",
-                    if is_recording {
-                        "Stop Recording"
-                    } else {
-                        "Start Recording"
-                    },
-                    is_recording,
-                    theme::STATUS_RECORDING,
-                    |this, cx| this.toggle_recording(cx),
-                    cx,
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(div().flex_1().child(control_button(
+                            "ctrl-record",
+                            if is_recording {
+                                "Stop Recording"
+                            } else {
+                                "Start Recording"
+                            },
+                            is_recording,
+                            theme::STATUS_RECORDING,
+                            |this, cx| this.toggle_recording(cx),
+                            cx,
+                        )))
+                        .when(is_recording, |el| {
+                            el.child(action_button(
+                                "ctrl-record-pause",
+                                if is_paused { "▶" } else { "⏸" },
+                                if is_paused {
+                                    theme::OBS_BLUE_SELECTED
+                                } else {
+                                    theme::BG_BUTTON
+                                },
+                                |this, cx| this.toggle_recording_pause(cx),
+                                cx,
+                            ))
+                        }),
+                )
                 .child(
                     div()
                         .flex()
@@ -5303,9 +5432,16 @@ impl StudioView {
 
     /// OBS bottom status bar
     fn render_status_bar(&self) -> impl IntoElement {
-        let rec_secs = self
-            .recording_started_at
-            .map_or(0, |t| t.elapsed().as_secs());
+        let rec_secs = self.recording_started_at.map_or(0, |t| {
+            let active_elapsed = if let Some(paused_at) = self.recording_paused_at {
+                paused_at.saturating_duration_since(t)
+            } else {
+                t.elapsed()
+            };
+            active_elapsed
+                .saturating_sub(self.recording_paused_accumulated)
+                .as_secs()
+        });
         let rec_time = format_hms(rec_secs);
 
         let (live_secs, live_active) = if let Some(ref streamer) = self.streamer {
@@ -5356,11 +5492,17 @@ impl StudioView {
                             .text_color(rgb(
                                 if self.state.recording_state == RecordingState::Recording {
                                     theme::STATUS_RECORDING
+                                } else if self.state.recording_state == RecordingState::Paused {
+                                    theme::METER_YELLOW
                                 } else {
                                     theme::TEXT_SECONDARY
                                 },
                             ))
-                            .child(format!("REC: {rec_time}")),
+                            .child(if self.state.recording_state == RecordingState::Paused {
+                                format!("REC (PAUSED): {rec_time}")
+                            } else {
+                                format!("REC: {rec_time}")
+                            }),
                     )
                     .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(format!(
                         "{codec_name} · {}",

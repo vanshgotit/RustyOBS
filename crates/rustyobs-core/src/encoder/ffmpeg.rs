@@ -65,6 +65,7 @@ pub struct FfmpegRecorder {
     video_tx: Sender<Arc<CapturedFrame>>,
     audio_tx: Sender<AudioBuffer>,
     stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<RecordingSummary>>>,
     frames_dropped: u64,
     codec_used: &'static str,
@@ -105,6 +106,8 @@ impl FfmpegRecorder {
         let (audio_tx, audio_rx) = bounded(AUDIO_QUEUE_CAP);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let pause_clone = Arc::clone(&pause_flag);
 
         let worker = thread::Builder::new()
             .name("rustyobs-recording-muxer".to_owned())
@@ -117,6 +120,7 @@ impl FfmpegRecorder {
                     video_rx,
                     audio_rx,
                     &stop_clone,
+                    &pause_clone,
                     codec,
                     hw,
                 )
@@ -129,11 +133,29 @@ impl FfmpegRecorder {
             video_tx,
             audio_tx,
             stop_flag,
+            pause_flag,
             worker: Some(worker),
             frames_dropped: 0,
             codec_used: codec,
             hardware_accelerated: hw,
         })
+    }
+
+    /// Pauses writing video and audio frames without closing the recording file.
+    pub fn pause(&self) {
+        self.pause_flag.store(true, Ordering::Release);
+    }
+
+    /// Resumes writing video and audio frames after [`Self::pause`].
+    pub fn resume(&self) {
+        self.pause_flag.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` while recording output is paused.
+    #[inline]
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.pause_flag.load(Ordering::Acquire)
     }
 
     /// Enqueues a captured video frame without blocking the caller.
@@ -276,6 +298,7 @@ fn run_muxer_loop(
     video_rx: Receiver<Arc<CapturedFrame>>,
     audio_rx: Receiver<AudioBuffer>,
     stop_flag: &AtomicBool,
+    pause_flag: &AtomicBool,
     codec: &str,
     hw: bool,
 ) -> Result<RecordingSummary> {
@@ -307,10 +330,14 @@ fn run_muxer_loop(
             audio_stream = Some(stream);
         }
 
+        let paused = pause_flag.load(Ordering::Acquire);
+
         if let Some(ref mut stream) = audio_stream {
             while let Ok(buf) = audio_rx.try_recv() {
-                tracker.record_audio_pts(clock.elapsed_ns());
-                write_stereo_f32le(stream, &buf);
+                if !paused {
+                    tracker.record_audio_pts(clock.elapsed_ns());
+                    write_stereo_f32le(stream, &buf);
+                }
             }
         }
 
@@ -327,6 +354,11 @@ fn run_muxer_loop(
         }
 
         let now = Instant::now();
+        if paused {
+            next_tick = now + frame_interval;
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         if now >= next_tick {
             if let Some(ref frame) = last_rgba_frame {
                 if let Err(err) = stdin.write_all(&frame.bytes) {

@@ -108,6 +108,7 @@ pub enum RecordingState {
     Stopped,
     Starting,
     Recording,
+    Paused,
     Stopping,
 }
 
@@ -127,6 +128,8 @@ pub enum AppCommand {
     StartCapture,
     StopCapture,
     StartRecording,
+    PauseRecording,
+    ResumeRecording,
     StopRecording,
     StartStreaming,
     StopStreaming,
@@ -247,6 +250,8 @@ pub enum AppEvent {
     CaptureStarted,
     CaptureStopped,
     RecordingStarted,
+    RecordingPaused,
+    RecordingResumed,
     RecordingStopped,
     StreamingStarted,
     StreamingStopped,

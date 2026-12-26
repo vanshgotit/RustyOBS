@@ -96,8 +96,33 @@ impl AppState {
                 tracing::debug!(state = ?self.recording_state, "recording started");
                 Ok(vec![AppEvent::RecordingStarted])
             }
-            AppCommand::StopRecording => {
+            AppCommand::PauseRecording => {
                 if self.recording_state != RecordingState::Recording {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot pause recording from {:?}",
+                        self.recording_state
+                    )));
+                }
+                self.recording_state = RecordingState::Paused;
+                tracing::debug!(state = ?self.recording_state, "recording paused");
+                Ok(vec![AppEvent::RecordingPaused])
+            }
+            AppCommand::ResumeRecording => {
+                if self.recording_state != RecordingState::Paused {
+                    return Err(RustyObsError::InvalidStateTransition(format!(
+                        "cannot resume recording from {:?}",
+                        self.recording_state
+                    )));
+                }
+                self.recording_state = RecordingState::Recording;
+                tracing::debug!(state = ?self.recording_state, "recording resumed");
+                Ok(vec![AppEvent::RecordingResumed])
+            }
+            AppCommand::StopRecording => {
+                if !matches!(
+                    self.recording_state,
+                    RecordingState::Recording | RecordingState::Paused
+                ) {
                     return Err(RustyObsError::InvalidStateTransition(format!(
                         "cannot stop recording from {:?}",
                         self.recording_state
