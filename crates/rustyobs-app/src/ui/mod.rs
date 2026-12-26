@@ -4533,6 +4533,33 @@ impl StudioView {
         )
     }
 
+    /// Compact menu and toolbar row found at the top of the OBS workspace.
+    fn render_top_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .gap(px(4.0))
+            .bg(rgb(theme::BG_DOCK_HEADER))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .child(div().flex().items_center().gap(px(2.0))
+                .child(div().px(px(7.0)).text_size(px(12.0)).text_color(rgb(theme::TEXT_PRIMARY)).child("RustyOBS"))
+                .children(["File", "Edit", "View", "Docks", "Profile", "Scene Collection", "Tools", "Help"].into_iter().map(|label| {
+                    action_button(format!("menu-{label}"), label, theme::BG_DOCK_HEADER, move |this, cx| {
+                        if label == "File" { this.status_message = "File actions are available from the workspace controls".to_owned(); }
+                        else if label == "Help" { this.status_message = "RustyOBS · OBS-inspired production workspace".to_owned(); }
+                        cx.notify();
+                    }, cx).into_any_element()
+                })))
+            .child(div().flex().items_center().gap(px(5.0))
+                .child(action_button("toolbar-settings", "⚙ Settings", theme::BG_BUTTON, |this, cx| { this.show_settings_dialog = true; cx.notify(); }, cx))
+                .child(div().px(px(8.0)).text_size(px(11.0)).text_color(rgb(theme::TEXT_MUTED)).child("Profile: Untitled")))
+    }
+
     /// OBS bottom status bar
     fn render_status_bar(&self) -> impl IntoElement {
         let rec_secs = self
@@ -4859,6 +4886,7 @@ impl gpui::Render for StudioView {
                     }
                 }),
             )
+            .child(self.render_top_menu(cx))
             .child(
                 div()
                     .flex()
@@ -5010,23 +5038,32 @@ impl gpui::Render for StudioView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0x000000))
+                    .bg(rgb(0x09090b))
                     .child(
                         div()
-                            .w(px(520.0))
-                            .p(px(18.0))
-                            .rounded(px(8.0))
+                            .w(px(720.0))
+                            .h(px(500.0))
+                            .rounded(px(5.0))
                             .bg(rgb(theme::BG_DOCK))
                             .border_1()
-                            .border_color(rgb(theme::BORDER_ACTIVE))
+                            .border_color(rgb(theme::BORDER_SUBTLE))
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
-                            .child(div().text_size(px(18.0)).child("Studio Settings"))
+                            .overflow_hidden()
+                            .child(div().flex().items_center().justify_between().h(px(38.0)).px(px(14.0)).bg(rgb(theme::BG_DOCK_HEADER)).border_b_1().border_color(rgb(theme::BORDER_SUBTLE))
+                                .child(div().flex().items_center().gap(px(9.0))
+                                    .child(div().w(px(9.0)).h(px(9.0)).rounded(px(5.0)).bg(rgb(theme::OBS_BLUE)))
+                                    .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Settings")))
+                                .child(action_button("settings-window-close", "✕", theme::BG_DOCK_HEADER, |this, cx| { this.show_settings_dialog = false; cx.notify(); }, cx)))
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap(px(5.0))
+                                    .px(px(14.0))
+                                    .py(px(12.0))
+                                    .border_b_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
                                     .child(action_button(
                                         "settings-tab-general",
                                         "General",
@@ -5333,16 +5370,10 @@ impl gpui::Render for StudioView {
                                         .child("Replay duration cycles from 15 to 60 seconds."),
                                 )
                             })
-                            .child(action_button(
-                                "settings-close",
-                                "Done",
-                                theme::OBS_BLUE_SELECTED,
-                                |this, cx| {
-                                    this.show_settings_dialog = false;
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
+                            .child(div().flex_1().min_h(px(190.0)).px(px(18.0)).py(px(14.0)).flex().flex_col().gap(px(14.0)))
+                            .child(div().flex().items_center().justify_between().px(px(14.0)).py(px(10.0)).border_t_1().border_color(rgb(theme::BORDER_SUBTLE))
+                                .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_MUTED)).child("Changes are saved as you make them."))
+                                .child(action_button("settings-close", "Close", theme::OBS_BLUE_SELECTED, |this, cx| { this.show_settings_dialog = false; cx.notify(); }, cx))),
                     ),
             );
         }
