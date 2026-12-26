@@ -12,7 +12,7 @@
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="RustyOBS">
         <Component Id="MainExecutable" Guid="3D709E4E-3189-4F0F-8077-15F662B0B310">
-          <File Id="RustyObsExe" Source="target\release\rustyobs.exe" KeyPath="yes" />
+          <File Id="RustyObsExe" Source="..\..\target\release\rustyobs.exe" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>

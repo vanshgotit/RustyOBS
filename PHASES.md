@@ -1,4 +1,3 @@
-
 # rustyOBS — Development Phases
 
 This document defines the development roadmap for rustyOBS.
@@ -14,6 +13,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Establish the application and development infrastructure.
 
 ### Tasks
+
 - [x] Initialize Rust workspace.
 - [x] Configure Cargo dependencies.
 - [x] Integrate GPUI.
@@ -26,6 +26,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Create initial application window.
 
 ### Completion Criteria
+
 - Application compiles on macOS.
 - Application opens a native desktop window.
 - Project structure is established.
@@ -40,6 +41,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 ### Tasks
 
 #### Main Window
+
 - [x] Dark theme.
 - [x] Application toolbar.
 - [x] Preview canvas.
@@ -50,6 +52,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Status bar.
 
 #### Scene Management
+
 - [x] Create scene.
 - [x] Delete scene.
 - [x] Rename scene.
@@ -57,12 +60,14 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Reorder scenes.
 
 #### Source Management
+
 - [x] Add source.
 - [x] Remove source.
 - [x] Enable/disable source.
 - [x] Reorder sources.
 
 ### Completion Criteria
+
 - All primary panels are functional.
 - Scene switching works.
 - Source lists update correctly.
@@ -75,6 +80,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Capture actual screen content across macOS, Windows, and Linux.
 
 ### Tasks
+
 - [x] Integrate macOS ScreenCaptureKit backend.
 - [x] Integrate Windows Graphics Capture backend.
 - [x] Integrate Linux PipeWire / XDG Desktop Portal backend.
@@ -90,6 +96,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Stop capture cleanly.
 
 ### Completion Criteria
+
 - User can select a display.
 - User can select an application window.
 - Captured frames are delivered to the media pipeline.
@@ -103,6 +110,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Display captured content in the studio preview.
 
 ### Tasks
+
 - [x] Build preview renderer.
 - [x] Display captured frames.
 - [x] Handle aspect ratios.
@@ -114,6 +122,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Integrate Metal rendering where appropriate.
 
 ### Completion Criteria
+
 - Live capture appears in preview.
 - Multiple sources can be composited.
 - Preview remains responsive during capture.
@@ -125,6 +134,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Capture microphone and system audio across macOS, Windows, and Linux.
 
 ### Tasks
+
 - [x] Enumerate microphone devices.
 - [x] Select audio input device.
 - [x] Capture microphone audio.
@@ -137,6 +147,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Handle sample-rate differences.
 
 ### Completion Criteria
+
 - Microphone audio is captured.
 - Audio levels update in the mixer.
 - Device changes are handled safely.
@@ -149,6 +160,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Produce playable video recordings.
 
 ### Tasks
+
 - [x] Implement media pipeline.
 - [x] Synchronize audio and video.
 - [x] Implement timestamp management.
@@ -162,6 +174,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Implement recording recovery strategy.
 
 ### Completion Criteria
+
 - User can start recording.
 - User can stop recording.
 - Output file plays correctly.
@@ -175,6 +188,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Build a flexible multi-source studio.
 
 ### Tasks
+
 - [x] Multiple visual sources.
 - [x] Source transformation.
 - [x] Source cropping.
@@ -186,6 +200,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Import/export scene configurations.
 
 ### Completion Criteria
+
 - Users can create complex scenes.
 - Scene configurations persist between launches.
 - Sources render in the expected order.
@@ -197,6 +212,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Enable live streaming.
 
 ### Tasks
+
 - [x] Implement RTMP output.
 - [x] Configure streaming URL.
 - [x] Configure stream key securely.
@@ -208,6 +224,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Implement graceful stream shutdown.
 
 ### Completion Criteria
+
 - User can stream to a compatible RTMP server.
 - Stream remains stable under normal network conditions.
 - Connection failures are handled gracefully.
@@ -219,6 +236,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Optimize media processing across all platforms.
 
 ### Tasks
+
 - [x] Investigate hardware encoders per OS (VideoToolbox on macOS, NVENC/AMF/QSV on Windows, VA-API/NVENC on Linux).
 - [x] Support hardware H.264 encoding.
 - [x] Support hardware HEVC encoding where appropriate.
@@ -228,6 +246,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Benchmark software vs hardware encoding.
 
 ### Completion Criteria
+
 - Hardware encoding works on supported hardware.
 - Software fallback works.
 - Performance improvements are measured.
@@ -239,6 +258,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Approach professional OBS-like functionality.
 
 ### Tasks
+
 - [x] Webcam capture.
 - [x] Audio filters.
 - [x] Video filters.
@@ -251,6 +271,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Profiles and collections.
 
 ### Completion Criteria
+
 - Advanced features are independently testable.
 - Plugins cannot destabilize core application state.
 - Configuration remains backward compatible.
@@ -262,8 +283,10 @@ The project will be developed incrementally. Each phase must produce a working, 
 **Goal:** Prepare rustyOBS for public use on macOS, Windows, and Linux.
 
 ### Tasks
-- [x] Application packaging (macOS `.app`/`.dmg`, Windows `.msi`/installer, Linux AppImage/Flatpak/deb).
-- [ ] Code signing per platform (scripts & entitlements ready; requires maintainer Developer ID / Authenticode certificates).
+
+- [x] Application packaging (macOS `.app`/`.dmg`, Windows `.msi`, Linux AppDir tarball).
+- [x] Prepare code-signing and notarization hooks (macOS entitlements and bundle script; Windows MSI source).
+- [ ] Sign releases with platform certificates (requires maintainer Developer ID / Authenticode certificates).
 - [ ] macOS notarization and Windows SmartScreen signing (notarization hooks ready; requires Apple Notary profile).
 - [x] Crash reporting strategy.
 - [x] Performance testing.
@@ -273,6 +296,7 @@ The project will be developed incrementally. Each phase must produce a working, 
 - [x] Release automation.
 
 ### Completion Criteria
+
 - Application installs cleanly.
 - Permissions are explained.
 - No critical crashes in release testing.
@@ -313,15 +337,15 @@ Tracked against the 235-feature OBS Studio parity matrix in [OBS-features.csv](O
 - **Partial:** 35 features
 - **To do:** 148 features
 
-| Area | Implemented (`Done`) | Partial (`Partial`) | Pending (`To do`) |
-|---|---|---|---|
-| **Scenes & Collections** | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override, nested scenes, scene filters | Missing-file folder search and relink by basename | OBS/Streamlabs/XSplit importers, ambiguous-match review and broader missing-file repair |
-| **Sources & Transform** | Add/remove/rename/duplicate/lock sources, show/hide, color overlay, edge crop, reorder, multi-select/delete, drag to move, flip, blending modes, position/size/rotation/aspect/center edit, copy/paste/reset transform | Groups, drag resize handles, image alpha/unload behavior, Text/Media/Browser runtimes | Remaining source types and advanced source controls |
-| **Preview & Studio Mode** | Live composed preview, zoom/pan controls and wheel gestures | Snapping guides, scene-edit undo/redo, manual T-bar transition scrubbing | Separate Preview/Program scenes, sensitivity settings, full transition workflow |
-| **Transitions** | Cut, Fade, directional Slide & Swipe (Left/Right/Up/Down), Zoom | Fade to Color (black), procedural Luma Wipe, procedural Stinger band | Configurable fade color/peak, luma image/softness/invert, video/audio stinger assets and transition point |
-| **Capture & Video Devices** | Display capture, window capture, cursor show/hide toggle; all discovered windows are selectable by app and title | Linux PipeWire/X11 backends, FFmpeg webcam (`avfoundation`/`dshow`/`v4l2`) | Syphon client capture, dedicated Windows Game Capture and selectable DXGI/WGC backend, DeckLink/AJA input |
-| **Audio & Filters** | Microphone capture, per-bus volume slider, mute/unmute, tri-color dB level meters, gain/polarity/sync-offset, noise gate/expander, color correction (gamma/contrast/brightness/saturation/hue/opacity) | Desktop/loopback capture, sample rate resampling, multi-track config, compressor sidechain | Per-app audio, RNNoise/Speex, VST 2/3, 3-band EQ, monitoring device, push-to-talk |
-| **Recording & Replay** | Start/stop recording, configurable recording folder, MKV, fragmented MP4, crash recovery, Replay Buffer (start/stop/save) | — | Pause/resume, hybrid MP4/MOV, remuxer, chapter markers, auto-splitting, low-disk guard |
-| **Virtual Camera & Screenshots** | — | Virtual camera sink lifecycle | OS driver registration (CoreMediaIO / DirectShow / `v4l2loopback`), screenshots |
-| **Encoders & Streaming** | `libx264`, `AAC`, RTMP/RTMPS start/stop, auto-reconnect | `VideoToolbox`/`NVENC`/`AMF`/`QSV`/`VA-API` H.264/HEVC via FFmpeg | Rate control modes (CBR/VBR/CRF/CQP), AV1, SRT/RIST/WHIP/HLS, Twitch/YouTube account docks |
-| **Interface, Hotkeys & Extensibility** | OBS Yami-style docks, theme variants (`Yami`/`Dark`/`Grey`/`Rachni`), Status bar, Profiles (new/rename/duplicate/remove/switch) | Basic settings dialog (canvas presets/FPS/cursor), capture/stream/recording stats, Hotkeys (in-window), Permission onboarding, panic-isolated `PluginHost`, Crash/Log infrastructure | Movable/floating docks, full Settings pages, CPU/memory/disk stats, Projectors/Multiview, WebSocket server, Lua/Python scripting, auto-updater |
+| Area                                   | Implemented (`Done`)                                                                                                                                                                                                   | Partial (`Partial`)                                                                                                                                                                  | Pending (`To do`)                                                                                                                              |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Scenes & Collections**               | Create, rename, delete, duplicate, reorder, switch active scene, list/grid mode, base resolution presets, TOML import/export, per-scene transition override, nested scenes, scene filters                              | Missing-file folder search and relink by basename                                                                                                                                    | OBS/Streamlabs/XSplit importers, ambiguous-match review and broader missing-file repair                                                        |
+| **Sources & Transform**                | Add/remove/rename/duplicate/lock sources, show/hide, color overlay, edge crop, reorder, multi-select/delete, drag to move, flip, blending modes, position/size/rotation/aspect/center edit, copy/paste/reset transform | Groups, drag resize handles, image alpha/unload behavior, Text/Media/Browser runtimes                                                                                                | Remaining source types and advanced source controls                                                                                            |
+| **Preview & Studio Mode**              | Live composed preview, zoom/pan controls and wheel gestures                                                                                                                                                            | Snapping guides, scene-edit undo/redo, manual T-bar transition scrubbing                                                                                                             | Separate Preview/Program scenes, sensitivity settings, full transition workflow                                                                |
+| **Transitions**                        | Cut, Fade, directional Slide & Swipe (Left/Right/Up/Down), Zoom                                                                                                                                                        | Fade to Color (black), procedural Luma Wipe, procedural Stinger band                                                                                                                 | Configurable fade color/peak, luma image/softness/invert, video/audio stinger assets and transition point                                      |
+| **Capture & Video Devices**            | Display capture, window capture, cursor show/hide toggle; all discovered windows are selectable by app and title                                                                                                       | Linux PipeWire/X11 backends, FFmpeg webcam (`avfoundation`/`dshow`/`v4l2`)                                                                                                           | Syphon client capture, dedicated Windows Game Capture and selectable DXGI/WGC backend, DeckLink/AJA input                                      |
+| **Audio & Filters**                    | Microphone capture, per-bus volume slider, mute/unmute, tri-color dB level meters, gain/polarity/sync-offset, noise gate/expander, color correction (gamma/contrast/brightness/saturation/hue/opacity)                 | Desktop/loopback capture, sample rate resampling, multi-track config, compressor sidechain                                                                                           | Per-app audio, RNNoise/Speex, VST 2/3, 3-band EQ, monitoring device, push-to-talk                                                              |
+| **Recording & Replay**                 | Start/stop recording, configurable recording folder, MKV, fragmented MP4, crash recovery, Replay Buffer (start/stop/save)                                                                                              | —                                                                                                                                                                                    | Pause/resume, hybrid MP4/MOV, remuxer, chapter markers, auto-splitting, low-disk guard                                                         |
+| **Virtual Camera & Screenshots**       | —                                                                                                                                                                                                                      | Virtual camera sink lifecycle                                                                                                                                                        | OS driver registration (CoreMediaIO / DirectShow / `v4l2loopback`), screenshots                                                                |
+| **Encoders & Streaming**               | `libx264`, `AAC`, RTMP/RTMPS start/stop, auto-reconnect                                                                                                                                                                | `VideoToolbox`/`NVENC`/`AMF`/`QSV`/`VA-API` H.264/HEVC via FFmpeg                                                                                                                    | Rate control modes (CBR/VBR/CRF/CQP), AV1, SRT/RIST/WHIP/HLS, Twitch/YouTube account docks                                                     |
+| **Interface, Hotkeys & Extensibility** | OBS Yami-style docks, theme variants (`Yami`/`Dark`/`Grey`/`Rachni`), Status bar, Profiles (new/rename/duplicate/remove/switch)                                                                                        | Basic settings dialog (canvas presets/FPS/cursor), capture/stream/recording stats, Hotkeys (in-window), Permission onboarding, panic-isolated `PluginHost`, Crash/Log infrastructure | Movable/floating docks, full Settings pages, CPU/memory/disk stats, Projectors/Multiview, WebSocket server, Lua/Python scripting, auto-updater |

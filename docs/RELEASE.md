@@ -20,7 +20,7 @@ RustyOBS follows [Semantic Versioning](https://semver.org/). All releases update
 ## Code Signing & Notarization
 
 - **macOS:** Set `APPLE_SIGNING_IDENTITY` ("Developer ID Application: ...") and `APPLE_NOTARY_PROFILE` before running `packaging/macos/bundle.sh` to sign with Hardened Runtime (`packaging/macos/entitlements.plist`), notarize via `xcrun notarytool`, and staple the `.app` and `.dmg`.
-- **Windows:** Build the MSI via WiX v4 using `packaging/windows/rustyobs.wxs` and sign `rustyobs.exe` + the `.msi` with an Authenticode certificate (`signtool.exe`) for SmartScreen reputation.
+- **Windows:** Build the MSI via WiX v4 using `wix build packaging/windows/rustyobs.wxs -o dist/windows/RustyOBS-windows-x86_64.msi`. The release workflow performs this packaging step. Sign `rustyobs.exe` and the `.msi` with an Authenticode certificate (`signtool.exe`) for SmartScreen reputation.
 - **Linux:** Run `packaging/linux/build-appimage.sh` to produce `RustyOBS-linux-x86_64.tar.gz` (`AppDir` with `.desktop` + `AppRun`).
 
 ## Automated GitHub Releases

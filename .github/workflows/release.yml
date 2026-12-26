@@ -25,7 +25,7 @@ jobs:
           - os: ubuntu-latest
             artifact_name: RustyOBS-linux-x86_64.tar.gz
           - os: windows-latest
-            artifact_name: RustyOBS-windows-x86_64.zip
+            artifact_name: RustyOBS-windows-x86_64.msi
 
     steps:
       - name: Checkout repository
@@ -58,22 +58,21 @@ jobs:
         if: runner.os == 'Linux'
         run: bash packaging/linux/build-appimage.sh
 
-      - name: Package Windows release zip
+      - name: Package Windows MSI
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          dotnet tool install --global wix --version 4.0.5
+          $env:PATH = "$env:USERPROFILE/.dotnet/tools;$env:PATH"
           cargo build --release -p rustyobs-app
           New-Item -ItemType Directory -Force -Path dist/windows | Out-Null
-          Copy-Item target/release/rustyobs.exe dist/windows/rustyobs.exe
-          Copy-Item LICENSE dist/windows/LICENSE
-          Copy-Item README.md dist/windows/README.md
-          Compress-Archive -Path dist/windows/* -DestinationPath dist/windows/RustyOBS-windows-x86_64.zip -Force
+          wix build packaging/windows/rustyobs.wxs -o dist/windows/RustyOBS-windows-x86_64.msi
 
       - name: Generate SHA-256 checksum
         shell: bash
         run: |
           mkdir -p release-assets
-          find dist -maxdepth 3 -type f \( -name "*.dmg" -o -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+          find dist -maxdepth 3 -type f \( -name "*.dmg" -o -name "*.tar.gz" -o -name "*.msi" \) -exec cp {} release-assets/ \;
           cd release-assets
           if command -v shasum >/dev/null 2>&1; then
             shasum -a 256 * > SHA256SUMS-${{ matrix.os }}.txt
