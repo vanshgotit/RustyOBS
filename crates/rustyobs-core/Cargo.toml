@@ -24,3 +24,6 @@ thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true
 xcap.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+syphon-core = "0.4.1"

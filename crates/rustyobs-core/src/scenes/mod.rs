@@ -292,8 +292,10 @@ pub enum SourceKind {
         width: u32,
         height: u32,
     },
-    /// Syphon server reference. Rendering requires a Syphon-capable backend.
+    /// Syphon server UUID and display name used to reconnect on launch.
     SyphonClient {
+        #[serde(default)]
+        server_uuid: String,
         server_name: String,
     },
 }

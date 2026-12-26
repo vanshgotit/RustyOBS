@@ -9,7 +9,7 @@
 mod panels;
 mod theme;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use rustyobs_core::audio::{
 };
 use rustyobs_core::capture::{
     CaptureConfig, CaptureManager, CapturePipelineEvent, CaptureTarget, DisplayInfo,
-    VirtualCameraSink, VirtualCameraState, WebcamCaptureBackend, WebcamDeviceInfo, WindowInfo,
-    XcapCaptureBackend, list_webcam_devices,
+    SyphonCaptureBackend, SyphonServerInfo, VirtualCameraSink, VirtualCameraState,
+    WebcamCaptureBackend, WebcamDeviceInfo, WindowInfo, XcapCaptureBackend, list_webcam_devices,
 };
 use rustyobs_core::config::ProfileManager;
 use rustyobs_core::core::{HotkeyAction, HotkeyMap};
@@ -133,6 +133,7 @@ pub(crate) struct StudioView {
     plugins: PluginHost,
     capture_backend: XcapCaptureBackend,
     webcam_backend: WebcamCaptureBackend,
+    syphon_backend: SyphonCaptureBackend,
     audio_engine: CpalAudioEngine,
     mic_filter_processor: AudioFilterProcessor,
     system_filter_processor: AudioFilterProcessor,
@@ -151,14 +152,17 @@ pub(crate) struct StudioView {
     displays: Vec<DisplayInfo>,
     windows: Vec<WindowInfo>,
     webcams: Vec<WebcamDeviceInfo>,
+    syphon_servers: Vec<SyphonServerInfo>,
     audio_devices: Vec<AudioDeviceInfo>,
     selected_mic_idx: usize,
     selected_target: Option<CaptureTarget>,
     latest_screen_frame: Option<Arc<CapturedFrame>>,
     latest_webcam_frame: Option<Arc<CapturedFrame>>,
+    latest_syphon_frames: HashMap<String, Arc<CapturedFrame>>,
     preview_image: Option<Arc<RenderImage>>,
     composed_preview_image: Option<Arc<RenderImage>>,
     webcam_preview_image: Option<Arc<RenderImage>>,
+    syphon_preview_images: HashMap<String, Arc<RenderImage>>,
     preview_polling: bool,
     slideshow_polling: bool,
     slideshow_epoch: Instant,
@@ -246,6 +250,7 @@ impl StudioView {
             plugins: PluginHost::new(),
             capture_backend,
             webcam_backend: WebcamCaptureBackend::new(),
+            syphon_backend: SyphonCaptureBackend::default(),
             audio_engine,
             mic_filter_processor: AudioFilterProcessor::default(),
             system_filter_processor: AudioFilterProcessor::default(),
@@ -264,14 +269,17 @@ impl StudioView {
             displays,
             windows,
             webcams,
+            syphon_servers: Vec::new(),
             audio_devices,
             selected_mic_idx: 0,
             selected_target,
             latest_screen_frame: None,
             latest_webcam_frame: None,
+            latest_syphon_frames: HashMap::new(),
             preview_image: None,
             composed_preview_image: None,
             webcam_preview_image: None,
+            syphon_preview_images: HashMap::new(),
             preview_polling: false,
             slideshow_polling: false,
             slideshow_epoch: Instant::now(),
@@ -318,51 +326,70 @@ impl StudioView {
 
     /// Reconnects enabled capture sources from the active saved scene on launch.
     fn restore_capture_sources(&mut self, cx: &mut Context<Self>) {
-        let (needs_display, webcam_id, audio_id, system_audio, has_slideshow) = self
-            .state
-            .scenes
-            .active_scene()
-            .map(|scene| {
-                let needs_display = scene
-                    .sources
-                    .iter()
-                    .any(|source| source.enabled && matches!(source.kind, SourceKind::LiveCapture));
-                let webcam_id = scene.sources.iter().find_map(|source| {
-                    if !source.enabled {
-                        return None;
-                    }
-                    match &source.kind {
-                        SourceKind::Webcam { device_id }
-                        | SourceKind::CaptureCardDevice { device_id } => Some(device_id.clone()),
-                        _ => None,
-                    }
-                });
-                let audio_id = scene.sources.iter().find_map(|source| {
-                    if !source.enabled {
-                        return None;
-                    }
-                    if let SourceKind::AudioInput { ref device_id } = source.kind {
-                        Some(device_id.clone())
-                    } else {
-                        None
-                    }
-                });
-                let system_audio = scene
-                    .sources
-                    .iter()
-                    .any(|source| source.enabled && matches!(source.kind, SourceKind::SystemAudio));
-                let has_slideshow = scene.sources.iter().any(|source| {
-                    source.enabled && matches!(source.kind, SourceKind::ImageSlideShow { .. })
-                });
-                (
-                    needs_display,
-                    webcam_id,
-                    audio_id,
-                    system_audio,
-                    has_slideshow,
-                )
-            })
-            .unwrap_or((false, None, None, false, false));
+        let (needs_display, webcam_id, audio_id, system_audio, has_slideshow, syphon_sources) =
+            self.state
+                .scenes
+                .active_scene()
+                .map(|scene| {
+                    let needs_display = scene.sources.iter().any(|source| {
+                        source.enabled && matches!(source.kind, SourceKind::LiveCapture)
+                    });
+                    let webcam_id = scene.sources.iter().find_map(|source| {
+                        if !source.enabled {
+                            return None;
+                        }
+                        match &source.kind {
+                            SourceKind::Webcam { device_id }
+                            | SourceKind::CaptureCardDevice { device_id } => {
+                                Some(device_id.clone())
+                            }
+                            _ => None,
+                        }
+                    });
+                    let audio_id = scene.sources.iter().find_map(|source| {
+                        if !source.enabled {
+                            return None;
+                        }
+                        if let SourceKind::AudioInput { ref device_id } = source.kind {
+                            Some(device_id.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    let system_audio = scene.sources.iter().any(|source| {
+                        source.enabled && matches!(source.kind, SourceKind::SystemAudio)
+                    });
+                    let has_slideshow = scene.sources.iter().any(|source| {
+                        source.enabled && matches!(source.kind, SourceKind::ImageSlideShow { .. })
+                    });
+                    let syphon_sources = scene
+                        .sources
+                        .iter()
+                        .filter_map(|source| {
+                            if !source.enabled {
+                                return None;
+                            }
+                            if let SourceKind::SyphonClient {
+                                ref server_uuid,
+                                ref server_name,
+                            } = source.kind
+                            {
+                                Some((server_uuid.clone(), server_name.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    (
+                        needs_display,
+                        webcam_id,
+                        audio_id,
+                        system_audio,
+                        has_slideshow,
+                        syphon_sources,
+                    )
+                })
+                .unwrap_or((false, None, None, false, false, Vec::new()));
 
         if needs_display {
             self.start_capture_session(cx);
@@ -396,6 +423,9 @@ impl StudioView {
         }
         if has_slideshow {
             self.spawn_slideshow_loop(cx);
+        }
+        for (server_uuid, server_name) in syphon_sources {
+            self.connect_syphon_source(&server_uuid, &server_name, cx);
         }
     }
 
@@ -494,6 +524,42 @@ impl StudioView {
             self.webcams.len(),
             self.audio_devices.len()
         );
+        cx.notify();
+    }
+
+    fn refresh_syphon_servers(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let servers = cx
+                .background_executor()
+                .spawn(async { SyphonCaptureBackend::list_servers() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.syphon_servers = servers;
+                view.status_message = if view.syphon_servers.is_empty() {
+                    "No Syphon servers found".to_owned()
+                } else {
+                    format!("Found {} Syphon server(s)", view.syphon_servers.len())
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connect_syphon_source(
+        &mut self,
+        server_uuid: &str,
+        server_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.syphon_backend.connect(server_uuid, server_name) {
+            Ok(_) => {
+                self.show_toast("Syphon connected", server_name, false, cx);
+                self.status_message = format!("Receiving Syphon: {server_name}");
+                self.spawn_preview_loop(cx);
+            }
+            Err(err) => self.show_toast("Syphon connection failed", err.to_string(), true, cx),
+        }
         cx.notify();
     }
 
@@ -790,7 +856,8 @@ impl StudioView {
                 let keep_running = this.update(cx, |view, cx| {
                     let screen_active = view.state.capture_state == CaptureState::Active;
                     let webcam_active = view.webcam_backend.is_active();
-                    if !screen_active && !webcam_active {
+                    let syphon_active = view.syphon_backend.is_active();
+                    if !screen_active && !webcam_active && !syphon_active {
                         view.preview_polling = false;
                         return false;
                     }
@@ -863,6 +930,25 @@ impl StudioView {
                         }
                     }
 
+                    for (server_uuid, syphon_frame) in view.syphon_backend.try_recv_frames() {
+                        let width = syphon_frame.width;
+                        let height = syphon_frame.height;
+                        let bgra = syphon_frame.to_bgra_bytes();
+                        view.latest_syphon_frames
+                            .insert(server_uuid.clone(), syphon_frame);
+                        if let Some(rgba) = image::RgbaImage::from_raw(width, height, bgra) {
+                            let render_img =
+                                Arc::new(RenderImage::new(smallvec![image::Frame::new(rgba)]));
+                            if let Some(previous) =
+                                view.syphon_preview_images.insert(server_uuid, render_img)
+                            {
+                                cx.drop_image(previous, None);
+                            }
+                            should_notify = true;
+                            frame_updated = true;
+                        }
+                    }
+
                     // Composite the active scene into recording/streaming/replay/vcam outputs.
                     let scene_needs_composite_preview =
                         view.state.scenes.active_scene().is_some_and(|scene| {
@@ -870,6 +956,7 @@ impl StudioView {
                                 || scene.sources.iter().any(|source| {
                                     matches!(source.kind, SourceKind::NestedScene { .. })
                                         || matches!(source.kind, SourceKind::ImageFile { .. })
+                                        || matches!(source.kind, SourceKind::SyphonClient { .. })
                                         || source.transform.flip_horizontal
                                         || source.transform.flip_vertical
                                         || source.blend_mode != BlendMode::Normal
@@ -883,14 +970,17 @@ impl StudioView {
                         && let Some(scene_id) = view.state.scenes.active_scene_id().cloned()
                     {
                         let (out_w, out_h) = view.recording_dimensions;
-                        if let Some(composed) = PreviewRenderer::compose_collection_output_frame(
-                            &view.state.scenes,
-                            &scene_id,
-                            out_w,
-                            out_h,
-                            view.latest_screen_frame.as_ref(),
-                            view.latest_webcam_frame.as_ref(),
-                        ) {
+                        if let Some(composed) =
+                            PreviewRenderer::compose_collection_output_frame_with_syphon(
+                                &view.state.scenes,
+                                &scene_id,
+                                out_w,
+                                out_h,
+                                view.latest_screen_frame.as_ref(),
+                                view.latest_webcam_frame.as_ref(),
+                                &view.latest_syphon_frames,
+                            )
+                        {
                             if scene_needs_composite_preview
                                 && let Some(rgba) = image::RgbaImage::from_raw(
                                     composed.width,
@@ -938,14 +1028,17 @@ impl StudioView {
                         let active_id = view.state.scenes.active_scene_id().cloned();
                         let mut tiles = Vec::new();
                         for scene in view.state.scenes.scenes().iter().take(12) {
-                            let Some(frame) = PreviewRenderer::compose_collection_output_frame(
-                                &view.state.scenes,
-                                &scene.id,
-                                320,
-                                180,
-                                view.latest_screen_frame.as_ref(),
-                                view.latest_webcam_frame.as_ref(),
-                            ) else {
+                            let Some(frame) =
+                                PreviewRenderer::compose_collection_output_frame_with_syphon(
+                                    &view.state.scenes,
+                                    &scene.id,
+                                    320,
+                                    180,
+                                    view.latest_screen_frame.as_ref(),
+                                    view.latest_webcam_frame.as_ref(),
+                                    &view.latest_syphon_frames,
+                                )
+                            else {
                                 continue;
                             };
                             if let Some(rgba) = image::RgbaImage::from_raw(
@@ -1402,7 +1495,7 @@ impl StudioView {
     fn source_menu_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         on_click: impl Fn(&mut StudioView, &mut Context<StudioView>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1412,6 +1505,35 @@ impl StudioView {
     }
 
     fn render_add_source_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let syphon_entries = self
+            .syphon_servers
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                let server_uuid = server.uuid.clone();
+                let server_name = server.display_name().to_owned();
+                let label = format!("◉  {} · {}", server.display_name(), server.app_name);
+                action_button(
+                    ("add-syphon-source", index),
+                    &label,
+                    theme::BG_DOCK,
+                    move |this, cx| {
+                        this.add_overlay_source(
+                            format!("Syphon: {server_name}"),
+                            SourceKind::SyphonClient {
+                                server_uuid: server_uuid.clone(),
+                                server_name: server_name.clone(),
+                            },
+                            SourceTransform::default(),
+                            cx,
+                        );
+                        this.connect_syphon_source(&server_uuid, &server_name, cx);
+                    },
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect::<Vec<_>>();
         div()
             .id("source-add-menu")
             .absolute()
@@ -1461,8 +1583,14 @@ impl StudioView {
                     if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
                         let name = format!("macOS Screen Capture {}", this.source_counter);
                         this.source_counter += 1;
-                        this.dispatch(AppCommand::AddSource { scene_id, name }, "Added screen capture", cx);
-                        if this.state.capture_state != CaptureState::Active { this.start_capture_session(cx); }
+                        this.dispatch(
+                            AppCommand::AddSource { scene_id, name },
+                            "Added screen capture",
+                            cx,
+                        );
+                        if this.state.capture_state != CaptureState::Active {
+                            this.start_capture_session(cx);
+                        }
                     }
                     this.show_add_source_menu = false;
                 },
@@ -1508,14 +1636,24 @@ impl StudioView {
                     if let Some(device) = this.webcams.first().cloned() {
                         this.add_overlay_source(
                             format!("{} (Capture Card)", device.name),
-                            SourceKind::CaptureCardDevice { device_id: device.id.clone() },
-                            SourceTransform { preserve_aspect: true, ..SourceTransform::default() },
+                            SourceKind::CaptureCardDevice {
+                                device_id: device.id.clone(),
+                            },
+                            SourceTransform {
+                                preserve_aspect: true,
+                                ..SourceTransform::default()
+                            },
                             cx,
                         );
                         this.start_webcam_if_needed(&device.id, cx);
                     } else {
                         this.show_add_source_menu = false;
-                        this.show_toast("No capture card found", "Connect a capture card and refresh devices.", true, cx);
+                        this.show_toast(
+                            "No capture card found",
+                            "Connect a capture card and refresh devices.",
+                            true,
+                            cx,
+                        );
                     }
                 },
                 cx,
@@ -1647,19 +1785,14 @@ impl StudioView {
                 cx,
             ))
             .child(self.source_menu_button(
-                "add-syphon-source",
-                "◉  Syphon Client",
+                "refresh-syphon-servers",
+                "↻  Refresh Syphon servers",
                 |this, cx| {
-                    this.add_overlay_source(
-                        "Syphon Client (unavailable)",
-                        SourceKind::SyphonClient { server_name: "Default Server".to_owned() },
-                        SourceTransform::default(),
-                        cx,
-                    );
-                    this.show_toast("Syphon receiver unavailable", "This build has no Syphon client backend; the source was added as a placeholder.", false, cx);
+                    this.refresh_syphon_servers(cx);
                 },
                 cx,
             ))
+            .children(syphon_entries)
             .child(
                 div()
                     .mt(px(4.0))
@@ -2612,6 +2745,9 @@ impl StudioView {
                 theme::OBS_BLUE_SELECTED,
                 |this, cx| {
                     this.show_add_source_menu = !this.show_add_source_menu;
+                    if this.show_add_source_menu {
+                        this.refresh_syphon_servers(cx);
+                    }
                     cx.notify();
                 },
                 cx,
@@ -2843,13 +2979,14 @@ impl StudioView {
         let fallback_preview = if composite_required && composite_preview.is_none() {
             active_scene
                 .and_then(|scene| {
-                    PreviewRenderer::compose_collection_output_frame(
+                    PreviewRenderer::compose_collection_output_frame_with_syphon(
                         &self.state.scenes,
                         &scene.id,
                         stage_rect.width.max(1.0) as u32,
                         stage_rect.height.max(1.0) as u32,
                         self.latest_screen_frame.as_ref(),
                         self.latest_webcam_frame.as_ref(),
+                        &self.latest_syphon_frames,
                     )
                 })
                 .and_then(|frame| {
@@ -3168,15 +3305,26 @@ impl StudioView {
                             .text_color(rgb(theme::TEXT_SECONDARY))
                             .child(format!("Browser: {url}"));
                     }
-                    SourceKind::SyphonClient { server_name } => {
-                        layer_box = layer_box
-                            .flex()
-                            .justify_center()
-                            .items_center()
-                            .bg(rgb(theme::BG_DOCK))
-                            .text_size(px(12.0))
-                            .text_color(rgb(theme::TEXT_SECONDARY))
-                            .child(format!("Syphon unavailable: {server_name}"));
+                    SourceKind::SyphonClient {
+                        server_uuid,
+                        server_name,
+                    } => {
+                        if let Some(frame) = self.syphon_preview_images.get(&server_uuid) {
+                            layer_box = layer_box.child(
+                                img(Arc::clone(frame))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            );
+                        } else {
+                            layer_box = layer_box
+                                .flex()
+                                .justify_center()
+                                .items_center()
+                                .bg(rgb(theme::BG_DOCK))
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child(format!("Waiting for Syphon: {server_name}"));
+                        }
                     }
                 }
 

@@ -328,6 +328,7 @@ impl PreviewRenderer {
             screen_frame,
             webcam_frame,
             &HashMap::new(),
+            &HashMap::new(),
         )
     }
 
@@ -341,6 +342,28 @@ impl PreviewRenderer {
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
     ) -> Option<Arc<CapturedFrame>> {
+        Self::compose_collection_output_frame_with_syphon(
+            collection,
+            scene_id,
+            out_width,
+            out_height,
+            screen_frame,
+            webcam_frame,
+            &HashMap::new(),
+        )
+    }
+
+    /// Composes a scene collection with frames received from Syphon servers.
+    #[must_use]
+    pub fn compose_collection_output_frame_with_syphon(
+        collection: &SceneCollection,
+        scene_id: &SceneId,
+        out_width: u32,
+        out_height: u32,
+        screen_frame: Option<&Arc<CapturedFrame>>,
+        webcam_frame: Option<&Arc<CapturedFrame>>,
+        syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
+    ) -> Option<Arc<CapturedFrame>> {
         Self::compose_collection_scene(
             collection,
             scene_id,
@@ -348,6 +371,7 @@ impl PreviewRenderer {
             out_height,
             screen_frame,
             webcam_frame,
+            syphon_frames,
             &mut Vec::new(),
         )
     }
@@ -359,6 +383,7 @@ impl PreviewRenderer {
         out_height: u32,
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
+        syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
         visited: &mut Vec<SceneId>,
     ) -> Option<Arc<CapturedFrame>> {
         if visited.contains(scene_id) {
@@ -378,6 +403,7 @@ impl PreviewRenderer {
                     out_height,
                     screen_frame,
                     webcam_frame,
+                    syphon_frames,
                     visited,
                 )
             {
@@ -392,6 +418,7 @@ impl PreviewRenderer {
             screen_frame,
             webcam_frame,
             &nested,
+            syphon_frames,
         )
     }
 
@@ -402,6 +429,7 @@ impl PreviewRenderer {
         screen_frame: Option<&Arc<CapturedFrame>>,
         webcam_frame: Option<&Arc<CapturedFrame>>,
         nested_frames: &HashMap<SourceId, Arc<CapturedFrame>>,
+        syphon_frames: &HashMap<String, Arc<CapturedFrame>>,
     ) -> Option<Arc<CapturedFrame>> {
         if out_width == 0 || out_height == 0 {
             return None;
@@ -561,9 +589,19 @@ impl PreviewRenderer {
                     color_hex,
                     layer.blend_mode,
                 ),
-                SourceKind::MediaFile { .. }
-                | SourceKind::Browser { .. }
-                | SourceKind::SyphonClient { .. } => {}
+                SourceKind::MediaFile { .. } | SourceKind::Browser { .. } => {}
+                SourceKind::SyphonClient { server_uuid, .. } => {
+                    if let Some(frame) = syphon_frames.get(&server_uuid) {
+                        latest_ts = latest_ts.max(frame.timestamp_ns);
+                        blit_scaled_rgba(
+                            frame,
+                            &mut canvas,
+                            out_width,
+                            out_height,
+                            BlitOptions::from(&layer),
+                        );
+                    }
+                }
             }
         }
 

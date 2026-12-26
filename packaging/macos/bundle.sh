@@ -10,11 +10,18 @@ echo "Building release binary..."
 cargo build --release -p rustyobs-app --manifest-path "$ROOT_DIR/Cargo.toml"
 
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 
 cp "$ROOT_DIR/target/release/rustyobs" "$APP_BUNDLE/Contents/MacOS/rustyobs"
 cp "$ROOT_DIR/packaging/macos/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 chmod +x "$APP_BUNDLE/Contents/MacOS/rustyobs"
+
+SYPHON_FRAMEWORK="$(find "$ROOT_DIR/target/release/build" -path '*/syphon-core/*/out/frameworks/Syphon.framework' -print -quit)"
+if [[ -z "$SYPHON_FRAMEWORK" ]]; then
+  echo "Syphon.framework was not produced by the release build" >&2
+  exit 1
+fi
+cp -R "$SYPHON_FRAMEWORK" "$APP_BUNDLE/Contents/Frameworks/Syphon.framework"
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
   echo "Code signing with identity: $APPLE_SIGNING_IDENTITY"

@@ -1,12 +1,14 @@
 //! Screen, window, webcam, and virtual camera capture subsystem.
 
 pub mod manager;
+pub mod syphon;
 pub mod types;
 pub mod vcam;
 pub mod webcam;
 pub mod xcap_backend;
 
 pub use self::manager::CaptureManager;
+pub use self::syphon::{SyphonCaptureBackend, SyphonServerInfo};
 pub use self::types::{
     CaptureConfig, CapturePipelineEvent, CaptureTarget, DisplayInfo, WindowInfo,
 };
