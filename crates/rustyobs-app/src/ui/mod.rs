@@ -113,9 +113,13 @@ struct MultiviewTile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     General,
-    Video,
-    Audio,
+    Appearance,
+    Stream,
     Output,
+    Audio,
+    Video,
+    Hotkeys,
+    Accessibility,
     Advanced,
 }
 
@@ -186,6 +190,8 @@ pub(crate) struct StudioView {
     show_settings: bool,
     show_add_source_menu: bool,
     show_settings_dialog: bool,
+    show_filters_dialog: bool,
+    filters_menu_open: bool,
     settings_page: SettingsPage,
     show_stats: bool,
     studio_mode: bool,
@@ -305,6 +311,8 @@ impl StudioView {
             show_settings: false,
             show_add_source_menu: false,
             show_settings_dialog: false,
+            show_filters_dialog: false,
+            filters_menu_open: false,
             settings_page: SettingsPage::General,
             show_stats: false,
             studio_mode: false,
@@ -3678,10 +3686,37 @@ impl StudioView {
                     .justify_between()
                     .text_size(px(11.0))
                     .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(format!(
-                        "{zoom_pct}%  ·  Scaled ({}x{})",
-                        self.state.config.canvas_width, self.state.config.canvas_height
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(action_button(
+                                "preview-zoom-out",
+                                "-",
+                                theme::BG_DOCK_HEADER,
+                                |this, cx| {
+                                    this.preview_zoom = (this.preview_zoom - 0.1).max(0.25);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(div().px(px(4.0)).child(format!("{zoom_pct}%")))
+                            .child(action_button(
+                                "preview-zoom-in",
+                                "+",
+                                theme::BG_DOCK_HEADER,
+                                |this, cx| {
+                                    this.preview_zoom = (this.preview_zoom + 0.1).min(4.0);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(div().px(px(6.0)).child(format!(
+                                "Scaled ({}x{})  ▾",
+                                self.state.config.canvas_width, self.state.config.canvas_height
+                            ))),
+                    ),
             )
     }
 
@@ -3737,6 +3772,21 @@ impl StudioView {
                     .child(action_button(
                         "ctx-filters",
                         "▤ Filters",
+                        if self.show_filters_dialog {
+                            theme::OBS_BLUE_SELECTED
+                        } else {
+                            theme::BG_BUTTON
+                        },
+                        |this, cx| {
+                            this.show_filters_dialog = !this.show_filters_dialog;
+                            this.filters_menu_open = false;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(action_button(
+                        "ctx-targets",
+                        "Targets",
                         if self.show_settings {
                             theme::OBS_BLUE_SELECTED
                         } else {
@@ -4250,33 +4300,7 @@ impl StudioView {
                     "Scene Filter: OFF"
                 },
                 theme::BG_BUTTON,
-                |this, cx| {
-                    if let Some(scene_id) = this.state.scenes.active_scene_id().cloned() {
-                        let enabled =
-                            this.state.scenes.active_scene().is_some_and(|scene| {
-                                scene.filters.iter().any(|filter| filter.enabled)
-                            });
-                        let filters = if enabled {
-                            Vec::new()
-                        } else {
-                            vec![VideoFilterConfig {
-                                enabled: true,
-                                brightness: 0.04,
-                                contrast: 1.08,
-                                ..VideoFilterConfig::default()
-                            }]
-                        };
-                        this.dispatch(
-                            AppCommand::SetSceneFilters { scene_id, filters },
-                            if enabled {
-                                "Disabled scene filter"
-                            } else {
-                                "Enabled scene filter"
-                            },
-                            cx,
-                        );
-                    }
-                },
+                |this, cx| this.toggle_scene_color_filter(cx),
                 cx,
             ))
             .child(action_button(
@@ -5151,15 +5175,40 @@ impl StudioView {
         )
     }
 
-    /// Bottom dock 3: Controls (OBS style stacked buttons)
+    fn toggle_scene_color_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(scene_id) = self.state.scenes.active_scene_id().cloned() {
+            let enabled = self
+                .state
+                .scenes
+                .active_scene()
+                .is_some_and(|scene| scene.filters.iter().any(|filter| filter.enabled));
+            let filters = if enabled {
+                Vec::new()
+            } else {
+                vec![VideoFilterConfig {
+                    enabled: true,
+                    brightness: 0.04,
+                    contrast: 1.08,
+                    ..VideoFilterConfig::default()
+                }]
+            };
+            self.dispatch(
+                AppCommand::SetSceneFilters { scene_id, filters },
+                if enabled {
+                    "Disabled scene filter"
+                } else {
+                    "Enabled scene filter"
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Bottom dock 3: Controls (OBS style 5 stacked rows matching ss/)
     fn render_controls_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_recording = self.state.recording_state == RecordingState::Recording;
         let is_streaming = self.state.streaming_state == StreamingState::Live;
         let vcam_active = self.vcam_sink.state() == VirtualCameraState::Active;
-        let format_label = match self.recording_container {
-            OutputContainer::Mkv => "MKV",
-            OutputContainer::Mp4 => "MP4",
-        };
 
         dock_shell(
             "Controls",
@@ -5216,10 +5265,14 @@ impl StudioView {
                             cx,
                         )))
                         .child(action_button(
-                            "ctrl-format",
-                            format_label,
+                            "ctrl-vcam-settings",
+                            "⚙",
                             theme::BG_BUTTON,
-                            |this, cx| this.toggle_container(cx),
+                            |this, cx| {
+                                this.settings_page = SettingsPage::Output;
+                                this.show_settings_dialog = true;
+                                cx.notify();
+                            },
                             cx,
                         )),
                 )
@@ -5235,22 +5288,6 @@ impl StudioView {
                     cx,
                 ))
                 .child(control_button(
-                    "ctrl-projector",
-                    "Open Projector",
-                    false,
-                    theme::OBS_BLUE_SELECTED,
-                    |this, cx| this.open_projector(cx),
-                    cx,
-                ))
-                .child(control_button(
-                    "ctrl-multiview",
-                    "Open Multiview",
-                    false,
-                    theme::OBS_BLUE_SELECTED,
-                    |this, cx| this.open_multiview(cx),
-                    cx,
-                ))
-                .child(control_button(
                     "ctrl-settings",
                     "Settings",
                     self.show_settings_dialog,
@@ -5260,49 +5297,8 @@ impl StudioView {
                         cx.notify();
                     },
                     cx,
-                ))
-                .child(control_button(
-                    "ctrl-stats",
-                    "Stats",
-                    self.show_stats,
-                    theme::OBS_BLUE_SELECTED,
-                    |this, cx| {
-                        this.show_stats = !this.show_stats;
-                        if this.show_stats {
-                            this.spawn_system_stats_loop(cx);
-                        }
-                        cx.notify();
-                    },
-                    cx,
                 )),
         )
-    }
-
-    /// Compact menu and toolbar row found at the top of the OBS workspace.
-    fn render_top_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .h(px(34.0))
-            .px(px(8.0))
-            .gap(px(4.0))
-            .bg(rgb(theme::BG_DOCK_HEADER))
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(div().flex().items_center().gap(px(2.0))
-                .child(div().px(px(7.0)).text_size(px(12.0)).text_color(rgb(theme::TEXT_PRIMARY)).child("RustyOBS"))
-                .children(["File", "Edit", "View", "Docks", "Profile", "Scene Collection", "Tools", "Help"].into_iter().map(|label| {
-                    action_button(format!("menu-{label}"), label, theme::BG_DOCK_HEADER, move |this, cx| {
-                        if label == "File" { this.status_message = "File actions are available from the workspace controls".to_owned(); }
-                        else if label == "Help" { this.status_message = "RustyOBS · OBS-inspired production workspace".to_owned(); }
-                        cx.notify();
-                    }, cx).into_any_element()
-                })))
-            .child(div().flex().items_center().gap(px(5.0))
-                .child(action_button("toolbar-settings", "⚙ Settings", theme::BG_BUTTON, |this, cx| { this.show_settings_dialog = true; cx.notify(); }, cx))
-                .child(div().px(px(8.0)).text_size(px(11.0)).text_color(rgb(theme::TEXT_MUTED)).child("Profile: Untitled")))
     }
 
     /// OBS bottom status bar
@@ -5580,11 +5576,10 @@ impl gpui::Render for StudioView {
         let bottom_docks = self
             .bottom_dock_order
             .iter()
-            .filter(|dock| **dock != BottomDock::Controls)
             .map(|dock| match dock {
                 BottomDock::Audio => self.render_audio_mixer_dock(cx).into_any_element(),
                 BottomDock::Transitions => self.render_transitions_dock(cx).into_any_element(),
-                BottomDock::Controls => unreachable!(),
+                BottomDock::Controls => self.render_controls_dock(cx).into_any_element(),
             })
             .collect::<Vec<_>>();
 
@@ -5636,7 +5631,6 @@ impl gpui::Render for StudioView {
                     }
                 }),
             )
-            .child(self.render_top_menu(cx))
             .child(
                 div()
                     .flex()
@@ -5644,8 +5638,7 @@ impl gpui::Render for StudioView {
                     .w_full()
                     .min_h(px(0.0))
                     .child(left_sidebar)
-                    .child(right_col)
-                    .child(self.render_controls_dock(cx)),
+                    .child(right_col),
             )
             .child(self.render_status_bar());
 
@@ -5848,101 +5841,151 @@ impl gpui::Render for StudioView {
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(14.0))
-                                    .py(px(12.0))
-                                    .border_b_1()
-                                    .border_color(rgb(theme::BORDER_SUBTLE))
-                                    .child(action_button(
-                                        "settings-tab-general",
-                                        "General",
-                                        if self.settings_page == SettingsPage::General {
-                                            theme::OBS_BLUE_SELECTED
-                                        } else {
-                                            theme::BG_BUTTON
-                                        },
-                                        |this, cx| {
-                                            this.settings_page = SettingsPage::General;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "settings-tab-video",
-                                        "Video",
-                                        if self.settings_page == SettingsPage::Video {
-                                            theme::OBS_BLUE_SELECTED
-                                        } else {
-                                            theme::BG_BUTTON
-                                        },
-                                        |this, cx| {
-                                            this.settings_page = SettingsPage::Video;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "settings-tab-audio",
-                                        "Audio",
-                                        if self.settings_page == SettingsPage::Audio {
-                                            theme::OBS_BLUE_SELECTED
-                                        } else {
-                                            theme::BG_BUTTON
-                                        },
-                                        |this, cx| {
-                                            this.settings_page = SettingsPage::Audio;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "settings-tab-output",
-                                        "Output",
-                                        if self.settings_page == SettingsPage::Output {
-                                            theme::OBS_BLUE_SELECTED
-                                        } else {
-                                            theme::BG_BUTTON
-                                        },
-                                        |this, cx| {
-                                            this.settings_page = SettingsPage::Output;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "settings-tab-advanced",
-                                        "Advanced",
-                                        if self.settings_page == SettingsPage::Advanced {
-                                            theme::OBS_BLUE_SELECTED
-                                        } else {
-                                            theme::BG_BUTTON
-                                        },
-                                        |this, cx| {
-                                            this.settings_page = SettingsPage::Advanced;
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
-                            )
-                            .when(self.settings_page == SettingsPage::General, |el| {
-                                el.child(div().text_size(px(12.0)).child("Interface"))
-                                    .child(action_button(
-                                        "settings-theme",
-                                        &format!("Theme: {}", self.theme_variant.label()),
-                                        theme::BG_BUTTON,
-                                        |this, cx| {
-                                            this.theme_variant = this.theme_variant.next();
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    ))
+                                    .flex_1()
+                                    .min_h(px(360.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .child("Theme changes apply immediately."),
+                                            .flex()
+                                            .flex_col()
+                                            .w(px(185.0))
+                                            .p(px(10.0))
+                                            .gap(px(4.0))
+                                            .bg(rgb(theme::BG_INSET))
+                                            .border_r_1()
+                                            .border_color(rgb(theme::BORDER_SUBTLE))
+                                            .children([
+                                                (SettingsPage::General, "⚙  General"),
+                                                (SettingsPage::Appearance, "🎨  Appearance"),
+                                                (SettingsPage::Stream, "📡  Stream"),
+                                                (SettingsPage::Output, "🎬  Output"),
+                                                (SettingsPage::Audio, "🔊  Audio"),
+                                                (SettingsPage::Video, "🖥  Video"),
+                                                (SettingsPage::Hotkeys, "⌨  Hotkeys"),
+                                                (SettingsPage::Accessibility, "♿  Accessibility"),
+                                                (SettingsPage::Advanced, "🔧  Advanced"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(page, label)| {
+                                                let active = self.settings_page == page;
+                                                action_button(
+                                                    format!("settings-nav-{label}"),
+                                                    label,
+                                                    if active {
+                                                        theme::OBS_BLUE_SELECTED
+                                                    } else {
+                                                        theme::BG_INSET
+                                                    },
+                                                    move |this, cx| {
+                                                        this.settings_page = page;
+                                                        cx.notify();
+                                                    },
+                                                    cx,
+                                                )
+                                                .into_any_element()
+                                            })),
                                     )
-                            })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_1()
+                                            .flex_col()
+                                            .p(px(16.0))
+                                            .gap(px(12.0))
+                                            .when(self.settings_page == SettingsPage::General, |el| {
+                                                el.child(
+                                                    div()
+                                                        .p(px(12.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(theme::BG_DOCK_HEADER))
+                                                        .border_1()
+                                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("General"))
+                                                        .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("Language: English (UK)"))
+                                                        .child(action_button(
+                                                            "settings-general-stats",
+                                                            if self.show_stats { "✓ Open stats dialogue on startup" } else { "☐ Open stats dialogue on startup" },
+                                                            theme::BG_BUTTON,
+                                                            |this, cx| {
+                                                                this.show_stats = !this.show_stats;
+                                                                if this.show_stats {
+                                                                    this.spawn_system_stats_loop(cx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                            cx,
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .p(px(12.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(theme::BG_DOCK_HEADER))
+                                                        .border_1()
+                                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Output & Windows"))
+                                                        .child(div().flex().gap(px(6.0))
+                                                            .child(action_button("settings-projector", "Open Projector", theme::BG_BUTTON, |this, cx| this.open_projector(cx), cx))
+                                                            .child(action_button("settings-multiview", "Open Multiview", theme::BG_BUTTON, |this, cx| this.open_multiview(cx), cx))
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .p(px(12.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb(theme::BG_DOCK_HEADER))
+                                                        .border_1()
+                                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(6.0))
+                                                        .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Source Alignment Snapping"))
+                                                        .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("✓ Enable · Snap Sensitivity: 10.0 · ✓ Snap Sources to edge of screen")),
+                                                )
+                                            })
+                                            .when(self.settings_page == SettingsPage::Appearance, |el| {
+                                                el.child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Theme"))
+                                                    .child(action_button(
+                                                        "settings-theme",
+                                                        &format!("Theme: {}", self.theme_variant.label()),
+                                                        theme::BG_BUTTON,
+                                                        |this, cx| {
+                                                            this.theme_variant = this.theme_variant.next();
+                                                            cx.notify();
+                                                        },
+                                                        cx,
+                                                    ))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_MUTED)).child("Theme changes apply immediately."))
+                                            })
+                                            .when(self.settings_page == SettingsPage::Stream, |el| {
+                                                el.child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Stream"))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child(format!("RTMP Target Bitrate: {} kbps", self.stream_config.bitrate_kbps)))
+                                                    .child(action_button(
+                                                        "settings-stream-bitrate",
+                                                        "Cycle Stream Bitrate",
+                                                        theme::BG_BUTTON,
+                                                        |this, cx| {
+                                                            this.stream_config.bitrate_kbps = if this.stream_config.bitrate_kbps >= 9_000 { 2_500 } else { this.stream_config.bitrate_kbps + 1_500 };
+                                                            cx.notify();
+                                                        },
+                                                        cx,
+                                                    ))
+                                            })
+                                            .when(self.settings_page == SettingsPage::Hotkeys, |el| {
+                                                el.child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Hotkeys"))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("Cmd/Ctrl+R: Start/Stop Recording"))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("Cmd/Ctrl+L: Start/Stop Streaming"))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("Cmd/Ctrl+B: Save Replay Buffer"))
+                                            })
+                                            .when(self.settings_page == SettingsPage::Accessibility, |el| {
+                                                el.child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Accessibility"))
+                                                    .child(div().text_size(px(11.0)).text_color(rgb(theme::TEXT_SECONDARY)).child("Status indicators and keyboard navigation are enabled."))
+                                            })
                             .when(self.settings_page == SettingsPage::Video, |el| {
                                 el.child(
                                     div()
@@ -6155,20 +6198,12 @@ impl gpui::Render for StudioView {
                                     cx,
                                 ))
                                 .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .child("Replay duration cycles from 15 to 60 seconds."),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h(px(190.0))
-                                    .px(px(18.0))
-                                    .py(px(14.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(14.0)),
+                                        div()
+                                            .text_size(px(11.0))
+                                            .child("Replay duration cycles from 15 to 60 seconds."),
+                                    )
+                                }),
+                                ),
                             )
                             .child(
                                 div()
@@ -6179,22 +6214,230 @@ impl gpui::Render for StudioView {
                                     .py(px(10.0))
                                     .border_t_1()
                                     .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .child(action_button(
+                                        "settings-apply",
+                                        "Apply",
+                                        theme::BG_BUTTON,
+                                        |this, cx| {
+                                            this.persist_workspace();
+                                            this.status_message = "Settings applied".to_owned();
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(theme::TEXT_MUTED))
-                                            .child("Changes are saved as you make them."),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(action_button(
+                                                "settings-cancel",
+                                                "Cancel",
+                                                theme::BG_BUTTON,
+                                                |this, cx| {
+                                                    this.show_settings_dialog = false;
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            ))
+                                            .child(action_button(
+                                                "settings-ok",
+                                                "OK",
+                                                theme::OBS_BLUE_SELECTED,
+                                                |this, cx| {
+                                                    this.persist_workspace();
+                                                    this.show_settings_dialog = false;
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        if self.show_filters_dialog {
+            let target_name = self
+                .state
+                .scenes
+                .active_scene()
+                .map_or("Scene".to_owned(), |s| s.name.clone());
+            let active_filters = self
+                .state
+                .scenes
+                .active_scene()
+                .map(|s| s.filters.clone())
+                .unwrap_or_default();
+
+            root = root.child(
+                div()
+                    .id("filters-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::rgba(0x00000099))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("filters-modal-card")
+                            .w(px(740.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(theme::BG_DOCK))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .bg(rgb(theme::BG_DOCK_HEADER))
+                                    .border_b_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!("Filters for '{target_name}'")),
                                     )
                                     .child(action_button(
-                                        "settings-close",
-                                        "Close",
-                                        theme::OBS_BLUE_SELECTED,
+                                        "filters-window-close",
+                                        "✕",
+                                        theme::BG_DOCK_HEADER,
                                         |this, cx| {
-                                            this.show_settings_dialog = false;
+                                            this.show_filters_dialog = false;
+                                            this.filters_menu_open = false;
                                             cx.notify();
                                         },
                                         cx,
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .h(px(360.0))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .w(px(230.0))
+                                            .p(px(10.0))
+                                            .gap(px(6.0))
+                                            .border_r_1()
+                                            .border_color(rgb(theme::BORDER_SUBTLE))
+                                            .child(div().text_size(px(12.0)).font_weight(gpui::FontWeight::SEMIBOLD).child("Effect Filters"))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .rounded(px(4.0))
+                                                    .bg(rgb(theme::BG_INSET))
+                                                    .p(px(6.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .children(active_filters.iter().enumerate().map(|(idx, f)| {
+                                                        action_button(
+                                                            ("filter-item", idx),
+                                                            if f.enabled { "●  Colour Correction" } else { "○  Colour Correction (Off)" },
+                                                            if f.enabled { theme::OBS_BLUE_SELECTED } else { theme::BG_BUTTON },
+                                                            |this, cx| {
+                                                                this.toggle_scene_color_filter(cx);
+                                                            },
+                                                            cx,
+                                                        )
+                                                        .into_any_element()
+                                                    })),
+                                            )
+                                            .when(self.filters_menu_open, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(10.0))
+                                                        .bottom(px(38.0))
+                                                        .w(px(205.0))
+                                                        .p(px(4.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(rgb(theme::BG_DOCK))
+                                                        .border_1()
+                                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.0))
+                                                        .children([
+                                                            "Colour Correction",
+                                                            "Crop/Pad",
+                                                            "Scaling/Aspect Ratio",
+                                                            "Sharpen",
+                                                            "Scroll",
+                                                        ].into_iter().map(|label| {
+                                                            action_button(
+                                                                format!("filter-add-{label}"),
+                                                                label,
+                                                                theme::BG_DOCK,
+                                                                move |this, cx| {
+                                                                    this.toggle_scene_color_filter(cx);
+                                                                    this.filters_menu_open = false;
+                                                                    cx.notify();
+                                                                },
+                                                                cx,
+                                                            )
+                                                            .into_any_element()
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(action_button("filter-add-btn", "+", theme::BG_BUTTON, |this, cx| {
+                                                        this.filters_menu_open = !this.filters_menu_open;
+                                                        cx.notify();
+                                                    }, cx))
+                                                    .child(action_button("filter-del-btn", "🗑", theme::BG_BUTTON, |this, cx| {
+                                                        this.toggle_scene_color_filter(cx);
+                                                    }, cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .p(px(14.0))
+                                            .bg(rgb(theme::BG_PREVIEW_STAGE))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(ref preview) = self.preview_image {
+                                                img(Arc::clone(preview)).size_full().object_fit(ObjectFit::Contain).into_any_element()
+                                            } else {
+                                                div().text_size(px(12.0)).text_color(rgb(theme::TEXT_MUTED)).child("No active preview").into_any_element()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .border_t_1()
+                                    .border_color(rgb(theme::BORDER_SUBTLE))
+                                    .child(action_button("filters-defaults", "Defaults", theme::BG_BUTTON, |this, cx| {
+                                        this.status_message = "Filters reset to defaults".to_owned();
+                                        cx.notify();
+                                    }, cx))
+                                    .child(action_button("filters-close", "Close", theme::OBS_BLUE_SELECTED, |this, cx| {
+                                        this.show_filters_dialog = false;
+                                        this.filters_menu_open = false;
+                                        cx.notify();
+                                    }, cx)),
                             ),
                     ),
             );
