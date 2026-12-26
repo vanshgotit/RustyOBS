@@ -10,7 +10,7 @@ mod panels;
 mod theme;
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
@@ -44,6 +44,7 @@ use rustyobs_core::{
     default_config_path, default_scenes_path, platform,
 };
 use smallvec::smallvec;
+use sysinfo::{Disks, System};
 
 use self::panels::{action_button, control_button, dock_shell};
 
@@ -93,6 +94,38 @@ struct SnapGuides {
     y: Option<f32>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemMetrics {
+    cpu_percent: f32,
+    memory_used_bytes: u64,
+    memory_total_bytes: u64,
+    disk_available_bytes: u64,
+    disk_total_bytes: u64,
+}
+
+#[derive(Clone)]
+struct MultiviewTile {
+    name: String,
+    active: bool,
+    image: Arc<RenderImage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    General,
+    Video,
+    Audio,
+    Output,
+    Advanced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BottomDock {
+    Audio,
+    Transitions,
+    Controls,
+}
+
 /// Root GPUI view styled after OBS Studio.
 pub(crate) struct StudioView {
     state: AppState,
@@ -129,6 +162,12 @@ pub(crate) struct StudioView {
     webcam_preview_image: Option<Arc<RenderImage>>,
     preview_polling: bool,
     audio_polling: bool,
+    stats_polling: bool,
+    system_metrics: SystemMetrics,
+    projector_feed: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    multiview_feed: Arc<Mutex<Vec<MultiviewTile>>>,
+    multiview_enabled: bool,
+    last_multiview_update: Instant,
     transition_started_at: Option<Instant>,
     selected_source_id: Option<SourceId>,
     selected_source_ids: HashSet<SourceId>,
@@ -138,10 +177,12 @@ pub(crate) struct StudioView {
     show_properties: bool,
     show_settings: bool,
     show_settings_dialog: bool,
+    settings_page: SettingsPage,
     show_stats: bool,
     studio_mode: bool,
     scene_grid_mode: bool,
     theme_variant: theme::ThemeVariant,
+    bottom_dock_order: [BottomDock; 3],
     copied_transform: Option<SourceTransform>,
     preview_drag: Option<PreviewDrag>,
     preview_zoom: f32,
@@ -231,6 +272,12 @@ impl StudioView {
             webcam_preview_image: None,
             preview_polling: false,
             audio_polling: false,
+            stats_polling: false,
+            system_metrics: SystemMetrics::default(),
+            projector_feed: Arc::new(Mutex::new(None)),
+            multiview_feed: Arc::new(Mutex::new(Vec::new())),
+            multiview_enabled: false,
+            last_multiview_update: Instant::now(),
             transition_started_at: None,
             selected_source_id,
             selected_source_ids,
@@ -240,10 +287,16 @@ impl StudioView {
             show_properties: false,
             show_settings: false,
             show_settings_dialog: false,
+            settings_page: SettingsPage::General,
             show_stats: false,
             studio_mode: false,
             scene_grid_mode: false,
             theme_variant: theme::ThemeVariant::Yami,
+            bottom_dock_order: [
+                BottomDock::Audio,
+                BottomDock::Transitions,
+                BottomDock::Controls,
+            ],
             copied_transform: None,
             preview_drag: None,
             preview_zoom: 1.0,
@@ -484,6 +537,53 @@ impl StudioView {
         .detach();
     }
 
+    fn spawn_system_stats_loop(&mut self, cx: &mut Context<Self>) {
+        if self.stats_polling {
+            return;
+        }
+        self.stats_polling = true;
+
+        cx.spawn(async move |this, cx| {
+            let mut system = System::new();
+            let mut disks = Disks::new_with_refreshed_list();
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                system.refresh_cpu();
+                system.refresh_memory();
+                disks.refresh_list();
+
+                let keep_running = this.update(cx, |view, cx| {
+                    if !view.show_stats {
+                        view.stats_polling = false;
+                        return false;
+                    }
+
+                    let recording_path = &view.state.config.recording_dir;
+                    let disk = disks
+                        .iter()
+                        .filter(|disk| recording_path.starts_with(disk.mount_point()))
+                        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+                        .or_else(|| disks.first());
+
+                    view.system_metrics = SystemMetrics {
+                        cpu_percent: system.global_cpu_info().cpu_usage(),
+                        memory_used_bytes: system.used_memory(),
+                        memory_total_bytes: system.total_memory(),
+                        disk_available_bytes: disk.map_or(0, |disk| disk.available_space()),
+                        disk_total_bytes: disk.map_or(0, |disk| disk.total_space()),
+                    };
+                    cx.notify();
+                    true
+                });
+
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn fan_out_audio(&mut self, buf: rustyobs_core::AudioBuffer) {
         if let Some(ref recorder) = self.recorder {
             recorder.push_audio_buffer(buf.clone());
@@ -703,6 +803,48 @@ impl StudioView {
 
                     if should_notify {
                         cx.notify();
+                    }
+                    if let Ok(mut feed) = view.projector_feed.lock() {
+                        *feed = view
+                            .composed_preview_image
+                            .as_ref()
+                            .or(view.preview_image.as_ref())
+                            .cloned();
+                    }
+                    if view.multiview_enabled
+                        && view.last_multiview_update.elapsed() >= Duration::from_millis(500)
+                    {
+                        view.last_multiview_update = Instant::now();
+                        let active_id = view.state.scenes.active_scene_id().cloned();
+                        let mut tiles = Vec::new();
+                        for scene in view.state.scenes.scenes().iter().take(12) {
+                            let Some(frame) = PreviewRenderer::compose_collection_output_frame(
+                                &view.state.scenes,
+                                &scene.id,
+                                320,
+                                180,
+                                view.latest_screen_frame.as_ref(),
+                                view.latest_webcam_frame.as_ref(),
+                            ) else {
+                                continue;
+                            };
+                            if let Some(rgba) = image::RgbaImage::from_raw(
+                                frame.width,
+                                frame.height,
+                                frame.to_bgra_bytes(),
+                            ) {
+                                tiles.push(MultiviewTile {
+                                    name: scene.name.clone(),
+                                    active: active_id.as_ref() == Some(&scene.id),
+                                    image: Arc::new(RenderImage::new(smallvec![
+                                        image::Frame::new(rgba,)
+                                    ])),
+                                });
+                            }
+                        }
+                        if let Ok(mut feed) = view.multiview_feed.lock() {
+                            *feed = tiles;
+                        }
                     }
                     true
                 });
@@ -3447,6 +3589,89 @@ impl StudioView {
             ))
     }
 
+    fn move_bottom_dock(&mut self, dock: BottomDock, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.bottom_dock_order.iter().position(|item| *item == dock) else {
+            return;
+        };
+        let next = index as isize + delta;
+        if (0..self.bottom_dock_order.len() as isize).contains(&next) {
+            self.bottom_dock_order.swap(index, next as usize);
+            cx.notify();
+        }
+    }
+
+    fn open_projector(&self, cx: &mut Context<Self>) {
+        let feed = Arc::clone(&self.projector_feed);
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(1280.0), px(720.0)), cx);
+        let task = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("RustyOBS Projector".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|_| ProjectorView::new(feed)),
+        );
+        cx.spawn(async move |_this, _cx| {
+            if let Err(err) = task.await {
+                tracing::warn!(error = %err, "projector window closed with an error");
+            }
+        })
+        .detach();
+    }
+
+    fn open_multiview(&mut self, cx: &mut Context<Self>) {
+        self.multiview_enabled = true;
+        let feed = Arc::clone(&self.multiview_feed);
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(1100.0), px(760.0)), cx);
+        let task = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("RustyOBS Multiview".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|_| MultiviewView::new(feed)),
+        );
+        cx.spawn(async move |_this, _cx| {
+            if let Err(err) = task.await {
+                tracing::warn!(error = %err, "multiview window closed with an error");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn bottom_dock_actions(&self, dock: BottomDock, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let id = match dock {
+            BottomDock::Audio => "audio",
+            BottomDock::Transitions => "transitions",
+            BottomDock::Controls => "controls",
+        };
+        div()
+            .flex()
+            .gap(px(3.0))
+            .child(action_button(
+                format!("dock-{id}-left"),
+                "←",
+                theme::BG_BUTTON,
+                move |this, cx| this.move_bottom_dock(dock, -1, cx),
+                cx,
+            ))
+            .child(action_button(
+                format!("dock-{id}-right"),
+                "→",
+                theme::BG_BUTTON,
+                move |this, cx| this.move_bottom_dock(dock, 1, cx),
+                cx,
+            ))
+            .into_any_element()
+    }
+
     /// Bottom dock 1: Audio Mixer (OBS style with blue slider + tri-color dB meter)
     fn render_audio_mixer_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mic_active = self.audio_engine.is_mic_active();
@@ -3886,297 +4111,299 @@ impl StudioView {
                     )),
             );
 
-        dock_shell("Audio Mixer", None)
-            .flex_1()
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(6.0))
-                    .children(channels),
-            )
-            .child(footer)
+        dock_shell(
+            "Audio Mixer",
+            Some(self.bottom_dock_actions(BottomDock::Audio, cx)),
+        )
+        .flex_1()
+        .h_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .px(px(10.0))
+                .py(px(6.0))
+                .gap(px(6.0))
+                .children(channels),
+        )
+        .child(footer)
     }
 
     /// Bottom dock 2: Scene Transitions (OBS style)
     fn render_transitions_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let transition = self.state.scenes.transition.clone();
 
-        dock_shell("Scene Transitions", None)
-            .w(px(270.0))
-            .h_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .p(px(10.0))
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("transition-select")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(theme::BG_BUTTON))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                let next = SceneTransition {
-                                    kind: this.state.scenes.transition.kind.next(),
-                                    duration_ms: this.state.scenes.transition.duration_ms,
-                                    ..this.state.scenes.transition.clone()
-                                };
-                                this.dispatch(
-                                    AppCommand::SetTransition { transition: next },
-                                    "Updated transition",
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(transition.kind.label()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("▾"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child("Duration"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgb(theme::BG_INSET))
-                                            .border_1()
-                                            .border_color(rgb(theme::BORDER_SUBTLE))
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!("{} ms", transition.duration_ms)),
-                                    )
-                                    .child(action_button(
-                                        "trans-dur-dec",
-                                        "∨",
-                                        theme::BG_BUTTON,
-                                        |this, cx| {
-                                            let next = SceneTransition {
-                                                kind: this.state.scenes.transition.kind,
-                                                duration_ms: this
-                                                    .state
-                                                    .scenes
-                                                    .transition
-                                                    .duration_ms
-                                                    .saturating_sub(50)
-                                                    .max(50),
-                                                ..this.state.scenes.transition.clone()
-                                            };
-                                            this.dispatch(
-                                                AppCommand::SetTransition { transition: next },
-                                                "Updated transition duration",
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "trans-dur-inc",
-                                        "∧",
-                                        theme::BG_BUTTON,
-                                        |this, cx| {
-                                            let next = SceneTransition {
-                                                kind: this.state.scenes.transition.kind,
-                                                duration_ms: (this
-                                                    .state
-                                                    .scenes
-                                                    .transition
-                                                    .duration_ms
-                                                    + 50)
-                                                    .min(2000),
-                                                ..this.state.scenes.transition.clone()
-                                            };
-                                            this.dispatch(
-                                                AppCommand::SetTransition { transition: next },
-                                                "Updated transition duration",
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(theme::TEXT_SECONDARY))
-                                            .child("T-Bar"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(rgb(theme::TEXT_PRIMARY))
-                                            .child(format!(
-                                                "{}%",
-                                                (self.transition_manual_progress.unwrap_or(0.0)
-                                                    * 100.0)
-                                                    .round()
-                                                    as u32
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .h(px(8.0))
-                                    .w_full()
-                                    .rounded(px(4.0))
-                                    .bg(rgb(theme::BG_INSET))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                            let progress =
-                                                this.transition_manual_progress.unwrap_or(0.0);
-                                            this.tbar_drag =
-                                                Some((f32::from(event.position.x), progress));
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(8.0))
-                                            .w(px(250.0
-                                                * self.transition_manual_progress.unwrap_or(0.0)))
-                                            .rounded(px(4.0))
-                                            .bg(rgb(theme::OBS_BLUE_SELECTED)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(4.0))
-                                    .child(action_button(
-                                        "tbar-arm",
-                                        "Arm Next",
-                                        theme::BG_BUTTON,
-                                        |this, cx| this.arm_transition_fader(cx),
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "tbar-back",
-                                        "−",
-                                        theme::BG_BUTTON,
-                                        |this, cx| this.adjust_transition_fader(-0.1, cx),
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "tbar-forward",
-                                        "+",
-                                        theme::BG_BUTTON,
-                                        |this, cx| this.adjust_transition_fader(0.1, cx),
-                                        cx,
-                                    ))
-                                    .child(action_button(
-                                        "tbar-take",
-                                        "Take",
-                                        theme::OBS_BLUE_SELECTED,
-                                        |this, cx| this.take_transition_fader(cx),
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .child(action_button(
-                        "trans-scene-override",
-                        &match self
-                            .state
-                            .scenes
-                            .active_scene()
-                            .and_then(|s| s.transition_override.clone())
-                        {
-                            Some(ov) => format!("Scene Override: {}", ov.kind.label()),
-                            None => "Scene Override: Global".to_owned(),
-                        },
-                        if self
-                            .state
-                            .scenes
-                            .active_scene()
-                            .and_then(|s| s.transition_override.clone())
-                            .is_some()
-                        {
-                            theme::OBS_BLUE_SELECTED
-                        } else {
-                            theme::BG_BUTTON
-                        },
-                        |this, cx| {
-                            if let Some(scene) = this.state.scenes.active_scene() {
-                                let scene_id = scene.id.clone();
-                                let next_ov = match scene.transition_override.clone() {
-                                    None => Some(this.state.scenes.transition.clone()),
-                                    Some(ov) => {
-                                        let next_kind = ov.kind.next();
-                                        if next_kind == rustyobs_core::TransitionKind::Cut {
-                                            None
-                                        } else {
-                                            Some(SceneTransition {
-                                                kind: next_kind,
-                                                duration_ms: ov.duration_ms,
-                                                ..ov
-                                            })
-                                        }
-                                    }
-                                };
-                                this.dispatch(
-                                    AppCommand::SetSceneTransitionOverride {
-                                        scene_id,
-                                        transition: next_ov,
+        dock_shell(
+            "Scene Transitions",
+            Some(self.bottom_dock_actions(BottomDock::Transitions, cx)),
+        )
+        .w(px(270.0))
+        .h_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .p(px(10.0))
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("transition-select")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme::BG_BUTTON))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            let next = SceneTransition {
+                                kind: this.state.scenes.transition.kind.next(),
+                                duration_ms: this.state.scenes.transition.duration_ms,
+                                ..this.state.scenes.transition.clone()
+                            };
+                            this.dispatch(
+                                AppCommand::SetTransition { transition: next },
+                                "Updated transition",
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(transition.kind.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("▾"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(theme::TEXT_SECONDARY))
+                                .child("Duration"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(theme::BG_INSET))
+                                        .border_1()
+                                        .border_color(rgb(theme::BORDER_SUBTLE))
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(format!("{} ms", transition.duration_ms)),
+                                )
+                                .child(action_button(
+                                    "trans-dur-dec",
+                                    "∨",
+                                    theme::BG_BUTTON,
+                                    |this, cx| {
+                                        let next = SceneTransition {
+                                            kind: this.state.scenes.transition.kind,
+                                            duration_ms: this
+                                                .state
+                                                .scenes
+                                                .transition
+                                                .duration_ms
+                                                .saturating_sub(50)
+                                                .max(50),
+                                            ..this.state.scenes.transition.clone()
+                                        };
+                                        this.dispatch(
+                                            AppCommand::SetTransition { transition: next },
+                                            "Updated transition duration",
+                                            cx,
+                                        );
                                     },
-                                    "Updated scene transition override",
                                     cx,
-                                );
-                            }
-                        },
-                        cx,
-                    )),
-            )
+                                ))
+                                .child(action_button(
+                                    "trans-dur-inc",
+                                    "∧",
+                                    theme::BG_BUTTON,
+                                    |this, cx| {
+                                        let next = SceneTransition {
+                                            kind: this.state.scenes.transition.kind,
+                                            duration_ms: (this.state.scenes.transition.duration_ms
+                                                + 50)
+                                                .min(2000),
+                                            ..this.state.scenes.transition.clone()
+                                        };
+                                        this.dispatch(
+                                            AppCommand::SetTransition { transition: next },
+                                            "Updated transition duration",
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(theme::TEXT_SECONDARY))
+                                        .child("T-Bar"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(theme::TEXT_PRIMARY))
+                                        .child(format!(
+                                            "{}%",
+                                            (self.transition_manual_progress.unwrap_or(0.0) * 100.0)
+                                                .round()
+                                                as u32
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(8.0))
+                                .w_full()
+                                .rounded(px(4.0))
+                                .bg(rgb(theme::BG_INSET))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                        let progress =
+                                            this.transition_manual_progress.unwrap_or(0.0);
+                                        this.tbar_drag =
+                                            Some((f32::from(event.position.x), progress));
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(8.0))
+                                        .w(px(
+                                            250.0 * self.transition_manual_progress.unwrap_or(0.0)
+                                        ))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(theme::OBS_BLUE_SELECTED)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(action_button(
+                                    "tbar-arm",
+                                    "Arm Next",
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.arm_transition_fader(cx),
+                                    cx,
+                                ))
+                                .child(action_button(
+                                    "tbar-back",
+                                    "−",
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.adjust_transition_fader(-0.1, cx),
+                                    cx,
+                                ))
+                                .child(action_button(
+                                    "tbar-forward",
+                                    "+",
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.adjust_transition_fader(0.1, cx),
+                                    cx,
+                                ))
+                                .child(action_button(
+                                    "tbar-take",
+                                    "Take",
+                                    theme::OBS_BLUE_SELECTED,
+                                    |this, cx| this.take_transition_fader(cx),
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(action_button(
+                    "trans-scene-override",
+                    &match self
+                        .state
+                        .scenes
+                        .active_scene()
+                        .and_then(|s| s.transition_override.clone())
+                    {
+                        Some(ov) => format!("Scene Override: {}", ov.kind.label()),
+                        None => "Scene Override: Global".to_owned(),
+                    },
+                    if self
+                        .state
+                        .scenes
+                        .active_scene()
+                        .and_then(|s| s.transition_override.clone())
+                        .is_some()
+                    {
+                        theme::OBS_BLUE_SELECTED
+                    } else {
+                        theme::BG_BUTTON
+                    },
+                    |this, cx| {
+                        if let Some(scene) = this.state.scenes.active_scene() {
+                            let scene_id = scene.id.clone();
+                            let next_ov = match scene.transition_override.clone() {
+                                None => Some(this.state.scenes.transition.clone()),
+                                Some(ov) => {
+                                    let next_kind = ov.kind.next();
+                                    if next_kind == rustyobs_core::TransitionKind::Cut {
+                                        None
+                                    } else {
+                                        Some(SceneTransition {
+                                            kind: next_kind,
+                                            duration_ms: ov.duration_ms,
+                                            ..ov
+                                        })
+                                    }
+                                }
+                            };
+                            this.dispatch(
+                                AppCommand::SetSceneTransitionOverride {
+                                    scene_id,
+                                    transition: next_ov,
+                                },
+                                "Updated scene transition override",
+                                cx,
+                            );
+                        }
+                    },
+                    cx,
+                )),
+        )
     }
 
     /// Bottom dock 3: Controls (OBS style stacked buttons)
@@ -4189,7 +4416,13 @@ impl StudioView {
             OutputContainer::Mp4 => "MP4",
         };
 
-        dock_shell("Controls", None).w(px(230.0)).h_full().child(
+        dock_shell(
+            "Controls",
+            Some(self.bottom_dock_actions(BottomDock::Controls, cx)),
+        )
+        .w(px(230.0))
+        .h_full()
+        .child(
             div()
                 .flex()
                 .flex_col()
@@ -4257,6 +4490,22 @@ impl StudioView {
                     cx,
                 ))
                 .child(control_button(
+                    "ctrl-projector",
+                    "Open Projector",
+                    false,
+                    theme::OBS_BLUE_SELECTED,
+                    |this, cx| this.open_projector(cx),
+                    cx,
+                ))
+                .child(control_button(
+                    "ctrl-multiview",
+                    "Open Multiview",
+                    false,
+                    theme::OBS_BLUE_SELECTED,
+                    |this, cx| this.open_multiview(cx),
+                    cx,
+                ))
+                .child(control_button(
                     "ctrl-settings",
                     "Settings",
                     self.show_settings_dialog,
@@ -4274,6 +4523,9 @@ impl StudioView {
                     theme::OBS_BLUE_SELECTED,
                     |this, cx| {
                         this.show_stats = !this.show_stats;
+                        if this.show_stats {
+                            this.spawn_system_stats_loop(cx);
+                        }
                         cx.notify();
                     },
                     cx,
@@ -4377,11 +4629,163 @@ fn load_render_image(path: &std::path::Path) -> Option<Arc<RenderImage>> {
     )])))
 }
 
+struct MultiviewView {
+    feed: Arc<Mutex<Vec<MultiviewTile>>>,
+    polling: bool,
+}
+
+impl MultiviewView {
+    fn new(feed: Arc<Mutex<Vec<MultiviewTile>>>) -> Self {
+        Self {
+            feed,
+            polling: false,
+        }
+    }
+}
+
+impl gpui::Render for MultiviewView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.polling {
+            self.polling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let tiles = self
+            .feed
+            .lock()
+            .map(|tiles| tiles.clone())
+            .unwrap_or_default();
+        let is_empty = tiles.is_empty();
+        let cards = tiles.into_iter().map(|tile| {
+            div()
+                .flex()
+                .flex_col()
+                .w(px(340.0))
+                .p(px(6.0))
+                .gap(px(4.0))
+                .bg(rgb(theme::BG_DOCK))
+                .border_2()
+                .border_color(rgb(if tile.active {
+                    theme::STATUS_LIVE
+                } else {
+                    theme::BORDER_SUBTLE
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(12.0))
+                        .text_color(rgb(theme::TEXT_PRIMARY))
+                        .child(tile.name)
+                        .child(if tile.active { "PROGRAM" } else { "" }),
+                )
+                .child(
+                    img(tile.image)
+                        .w_full()
+                        .h(px(180.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+        });
+
+        div()
+            .size_full()
+            .p(px(12.0))
+            .gap(px(8.0))
+            .flex()
+            .flex_wrap()
+            .bg(rgb(theme::BG_APP))
+            .children(cards)
+            .when(is_empty, |el| {
+                el.child(
+                    div()
+                        .text_size(px(14.0))
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Start capture to populate scene previews."),
+                )
+            })
+    }
+}
+
+struct ProjectorView {
+    feed: Arc<Mutex<Option<Arc<RenderImage>>>>,
+    polling: bool,
+}
+
+impl ProjectorView {
+    fn new(feed: Arc<Mutex<Option<Arc<RenderImage>>>>) -> Self {
+        Self {
+            feed,
+            polling: false,
+        }
+    }
+}
+
+impl gpui::Render for ProjectorView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.polling {
+            self.polling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let image = self.feed.lock().ok().and_then(|feed| feed.clone());
+        div()
+            .size_full()
+            .bg(rgb(theme::BG_PREVIEW_CANVAS))
+            .child(if let Some(image) = image {
+                img(image)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .size_full()
+                    .justify_center()
+                    .items_center()
+                    .text_size(px(16.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Waiting for preview frames")
+                    .into_any_element()
+            })
+    }
+}
+
 fn format_hms(total_secs: u64) -> String {
     let hrs = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
     format!("{hrs:02}:{mins:02}:{secs:02}")
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    }
 }
 
 impl gpui::Render for StudioView {
@@ -4401,6 +4805,12 @@ impl gpui::Render for StudioView {
             right_col = right_col.child(self.render_targets_drawer(cx));
         }
 
+        let bottom_docks = self.bottom_dock_order.map(|dock| match dock {
+            BottomDock::Audio => self.render_audio_mixer_dock(cx).into_any_element(),
+            BottomDock::Transitions => self.render_transitions_dock(cx).into_any_element(),
+            BottomDock::Controls => self.render_controls_dock(cx).into_any_element(),
+        });
+
         let right_col = right_col.child(
             div()
                 .flex()
@@ -4409,9 +4819,7 @@ impl gpui::Render for StudioView {
                 .p(px(6.0))
                 .gap(px(6.0))
                 .bg(rgb(theme::BG_APP))
-                .child(self.render_audio_mixer_dock(cx))
-                .child(self.render_transitions_dock(cx))
-                .child(self.render_controls_dock(cx)),
+                .children(bottom_docks),
         );
 
         let left_sidebar = div()
@@ -4554,6 +4962,21 @@ impl gpui::Render for StudioView {
                         },
                         recording_secs
                     )))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .child(format!("CPU: {:.0}%", self.system_metrics.cpu_percent)),
+                    )
+                    .child(div().text_size(px(11.0)).child(format!(
+                        "Memory: {} / {}",
+                        format_bytes(self.system_metrics.memory_used_bytes),
+                        format_bytes(self.system_metrics.memory_total_bytes)
+                    )))
+                    .child(div().text_size(px(11.0)).child(format!(
+                        "Recording volume free: {} / {}",
+                        format_bytes(self.system_metrics.disk_available_bytes),
+                        format_bytes(self.system_metrics.disk_total_bytes)
+                    )))
                     .child(div().text_size(px(11.0)).child(match stream {
                         Some(stats) => format!(
                             "Stream: {} sent · {} dropped · {} ms",
@@ -4602,99 +5025,314 @@ impl gpui::Render for StudioView {
                             .child(div().text_size(px(18.0)).child("Studio Settings"))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .child(format!("Base canvas: {resolution}")),
-                            )
-                            .child(
-                                div()
                                     .flex()
-                                    .gap(px(6.0))
+                                    .gap(px(5.0))
                                     .child(action_button(
-                                        "settings-720p",
-                                        "1280 × 720",
-                                        theme::BG_BUTTON,
+                                        "settings-tab-general",
+                                        "General",
+                                        if self.settings_page == SettingsPage::General {
+                                            theme::OBS_BLUE_SELECTED
+                                        } else {
+                                            theme::BG_BUTTON
+                                        },
                                         |this, cx| {
-                                            this.state.config.canvas_width = 1280;
-                                            this.state.config.canvas_height = 720;
-                                            this.persist_workspace();
+                                            this.settings_page = SettingsPage::General;
                                             cx.notify();
                                         },
                                         cx,
                                     ))
                                     .child(action_button(
-                                        "settings-1080p",
-                                        "1920 × 1080",
-                                        theme::BG_BUTTON,
+                                        "settings-tab-video",
+                                        "Video",
+                                        if self.settings_page == SettingsPage::Video {
+                                            theme::OBS_BLUE_SELECTED
+                                        } else {
+                                            theme::BG_BUTTON
+                                        },
                                         |this, cx| {
-                                            this.state.config.canvas_width = 1920;
-                                            this.state.config.canvas_height = 1080;
-                                            this.persist_workspace();
+                                            this.settings_page = SettingsPage::Video;
                                             cx.notify();
                                         },
                                         cx,
                                     ))
                                     .child(action_button(
-                                        "settings-1440p",
-                                        "2560 × 1440",
-                                        theme::BG_BUTTON,
+                                        "settings-tab-audio",
+                                        "Audio",
+                                        if self.settings_page == SettingsPage::Audio {
+                                            theme::OBS_BLUE_SELECTED
+                                        } else {
+                                            theme::BG_BUTTON
+                                        },
                                         |this, cx| {
-                                            this.state.config.canvas_width = 2560;
-                                            this.state.config.canvas_height = 1440;
-                                            this.persist_workspace();
+                                            this.settings_page = SettingsPage::Audio;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-tab-output",
+                                        "Output",
+                                        if self.settings_page == SettingsPage::Output {
+                                            theme::OBS_BLUE_SELECTED
+                                        } else {
+                                            theme::BG_BUTTON
+                                        },
+                                        |this, cx| {
+                                            this.settings_page = SettingsPage::Output;
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-tab-advanced",
+                                        "Advanced",
+                                        if self.settings_page == SettingsPage::Advanced {
+                                            theme::OBS_BLUE_SELECTED
+                                        } else {
+                                            theme::BG_BUTTON
+                                        },
+                                        |this, cx| {
+                                            this.settings_page = SettingsPage::Advanced;
                                             cx.notify();
                                         },
                                         cx,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .child(format!("Frame rate: {fps} fps")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.0))
+                            .when(self.settings_page == SettingsPage::General, |el| {
+                                el.child(div().text_size(px(12.0)).child("Interface"))
                                     .child(action_button(
-                                        "settings-fps-down",
-                                        "−",
+                                        "settings-theme",
+                                        &format!("Theme: {}", self.theme_variant.label()),
                                         theme::BG_BUTTON,
                                         |this, cx| {
-                                            this.state.config.fps =
-                                                this.state.config.fps.saturating_sub(1).max(1);
-                                            this.persist_workspace();
+                                            this.theme_variant = this.theme_variant.next();
                                             cx.notify();
                                         },
                                         cx,
                                     ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .child("Theme changes apply immediately."),
+                                    )
+                            })
+                            .when(self.settings_page == SettingsPage::Video, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .child(format!("Base canvas: {resolution}")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(action_button(
+                                            "settings-720p",
+                                            "1280 × 720",
+                                            theme::BG_BUTTON,
+                                            |this, cx| {
+                                                this.state.config.canvas_width = 1280;
+                                                this.state.config.canvas_height = 720;
+                                                this.persist_workspace();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                        .child(action_button(
+                                            "settings-1080p",
+                                            "1920 × 1080",
+                                            theme::BG_BUTTON,
+                                            |this, cx| {
+                                                this.state.config.canvas_width = 1920;
+                                                this.state.config.canvas_height = 1080;
+                                                this.persist_workspace();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                        .child(action_button(
+                                            "settings-1440p",
+                                            "2560 × 1440",
+                                            theme::BG_BUTTON,
+                                            |this, cx| {
+                                                this.state.config.canvas_width = 2560;
+                                                this.state.config.canvas_height = 1440;
+                                                this.persist_workspace();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .child(format!("Frame rate: {fps} fps")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(action_button(
+                                            "settings-fps-down",
+                                            "−",
+                                            theme::BG_BUTTON,
+                                            |this, cx| {
+                                                this.state.config.fps =
+                                                    this.state.config.fps.saturating_sub(1).max(1);
+                                                this.persist_workspace();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                        .child(action_button(
+                                            "settings-fps-up",
+                                            "+",
+                                            theme::BG_BUTTON,
+                                            |this, cx| {
+                                                this.state.config.fps =
+                                                    (this.state.config.fps + 1).min(240);
+                                                this.persist_workspace();
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        )),
+                                )
+                                .child(action_button(
+                                    "settings-cursor",
+                                    if self.state.config.show_cursor {
+                                        "Cursor: shown"
+                                    } else {
+                                        "Cursor: hidden"
+                                    },
+                                    theme::BG_BUTTON,
+                                    |this, cx| {
+                                        this.state.config.show_cursor =
+                                            !this.state.config.show_cursor;
+                                        this.persist_workspace();
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .when(self.settings_page == SettingsPage::Audio, |el| {
+                                el.child(
+                                    div().text_size(px(12.0)).child("Audio devices and capture"),
+                                )
+                                .child(action_button(
+                                    "settings-audio-cycle-mic",
+                                    &format!(
+                                        "Microphone: {}",
+                                        self.audio_devices
+                                            .get(self.selected_mic_idx)
+                                            .map_or("Unavailable", |device| device.name.as_str())
+                                    ),
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.cycle_mic_device(cx),
+                                    cx,
+                                ))
+                                .child(action_button(
+                                    "settings-audio-ptt",
+                                    if self.push_to_talk_enabled {
+                                        "Push-to-talk: Space"
+                                    } else {
+                                        "Push-to-talk: disabled"
+                                    },
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.toggle_push_to_talk(cx),
+                                    cx,
+                                ))
+                                .child(
+                                    div().text_size(px(11.0)).child(
+                                        "Hold Space while the studio window is focused to talk.",
+                                    ),
+                                )
+                            })
+                            .when(self.settings_page == SettingsPage::Output, |el| {
+                                el.child(div().text_size(px(12.0)).child("Recording output"))
                                     .child(action_button(
-                                        "settings-fps-up",
-                                        "+",
+                                        "settings-output-container",
+                                        &format!(
+                                            "Container: {}",
+                                            self.state.config.container.extension().to_uppercase()
+                                        ),
                                         theme::BG_BUTTON,
-                                        |this, cx| {
-                                            this.state.config.fps =
-                                                (this.state.config.fps + 1).min(240);
-                                            this.persist_workspace();
-                                            cx.notify();
+                                        |this, cx| this.toggle_container(cx),
+                                        cx,
+                                    ))
+                                    .child(action_button(
+                                        "settings-output-directory",
+                                        &format!(
+                                            "Folder: {}",
+                                            self.state.config.recording_dir.display()
+                                        ),
+                                        theme::BG_BUTTON,
+                                        |_this, cx| {
+                                            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                                files: false,
+                                                directories: true,
+                                                multiple: false,
+                                                prompt: Some("Select recording folder".into()),
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                if let Ok(Ok(Some(paths))) = receiver.await {
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        if let Some(path) = paths.first() {
+                                                            view.state.config.recording_dir =
+                                                                path.clone();
+                                                            view.persist_workspace();
+                                                            view.status_message = format!(
+                                                                "Recording folder: {}",
+                                                                path.display()
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }
+                                            })
+                                            .detach();
                                         },
                                         cx,
-                                    )),
-                            )
-                            .child(action_button(
-                                "settings-cursor",
-                                if self.state.config.show_cursor {
-                                    "Cursor: shown"
-                                } else {
-                                    "Cursor: hidden"
-                                },
-                                theme::BG_BUTTON,
-                                |this, cx| {
-                                    this.state.config.show_cursor = !this.state.config.show_cursor;
-                                    this.persist_workspace();
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
+                                    ))
+                            })
+                            .when(self.settings_page == SettingsPage::Advanced, |el| {
+                                el.child(
+                                    div().text_size(px(12.0)).child("Encoder and replay buffer"),
+                                )
+                                .child(action_button(
+                                    "settings-advanced-encoder",
+                                    &format!("Encoder: {}", self.state.config.encoder.label()),
+                                    theme::BG_BUTTON,
+                                    |this, cx| this.cycle_encoder_profile(cx),
+                                    cx,
+                                ))
+                                .child(action_button(
+                                    "settings-replay-duration",
+                                    &format!(
+                                        "Replay buffer: {} seconds",
+                                        self.state.config.replay_buffer_seconds
+                                    ),
+                                    theme::BG_BUTTON,
+                                    |this, cx| {
+                                        this.state.config.replay_buffer_seconds =
+                                            if this.state.config.replay_buffer_seconds >= 60 {
+                                                15
+                                            } else {
+                                                this.state.config.replay_buffer_seconds + 15
+                                            };
+                                        this.replay_buffer = ReplayBuffer::new(
+                                            this.state.config.replay_buffer_seconds,
+                                        );
+                                        this.persist_workspace();
+                                        cx.notify();
+                                    },
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .child("Replay duration cycles from 15 to 60 seconds."),
+                                )
+                            })
                             .child(action_button(
                                 "settings-close",
                                 "Done",

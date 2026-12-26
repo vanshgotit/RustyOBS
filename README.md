@@ -37,6 +37,8 @@ The goal is a fast, understandable studio that can grow without turning its core
 - Scene creation, rename, duplicate, reorder, delete, switching, and transitions.
 - Source visibility, reorder, transform, crop, grouping, and multi-selection.
 - Preview interaction: drag sources to move; grab the corner handle to resize. Shift-drag also resizes.
+- Bottom docks can be reordered from their header arrows. Settings are grouped into General, Video, Audio, Output, and Advanced pages.
+- Open a live projector window or a multiview window with up to 12 scene previews. The Stats panel reports CPU, memory, recording-volume disk space, capture, recording, and stream metrics.
 - Horizontal/vertical flip and blend modes for composited sources.
 - Nested scenes and scene filters in the composition model.
 
